@@ -32,6 +32,18 @@ def get_usage_tracker():
     return _instance
 
 
+def entry_category(entry: Dict[str, Any]) -> str:
+    """Return the high-level usage category for a logged usage entry."""
+    op = str(entry.get("operation") or "chat").lower()
+    if op in ("3d_gen", "3d_texture", "3d"):
+        return "3d"
+    if op in ("image_gen", "image", "image_edit"):
+        return "image"
+    if op == "embedding":
+        return "embedding"
+    return "chat"
+
+
 class UsageTracker:
     """Tracks all API usage: calls, tokens, costs."""
 
@@ -132,9 +144,17 @@ class UsageTracker:
             "operation": operation,
             "trace_id": trace_id,
             "success": success,
-            "tokens_estimated": "usage" not in metadata,
+            "tokens_estimated": (
+                bool(metadata["tokens_estimated"])
+                if "tokens_estimated" in metadata
+                else ("usage" not in metadata)
+            ),
             "source": source
         }
+
+        for opt_key in ("token_unit", "duration_ms", "textured", "active_voxels"):
+            if opt_key in metadata and metadata[opt_key] is not None:
+                entry[opt_key] = metadata[opt_key]
 
         # Persist routing metadata
         if metadata.get("route_picker"):
@@ -194,27 +214,45 @@ class UsageTracker:
         filtered.sort(key=lambda x: x.get("timestamp", ""))
         return filtered
 
+    def _filter_entries(
+        self,
+        entries: List[Dict[str, Any]],
+        show_local: bool = True,
+        show_api: bool = True,
+        categories: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Filter usage entries by provider visibility and optional category allowlist."""
+        out = entries
+        if not show_local or not show_api:
+            out = [
+                e for e in out
+                if (show_local and e.get("provider") == "local") or
+                   (show_api and e.get("provider") != "local")
+            ]
+        if categories is not None:
+            allowed = {str(c).strip().lower() for c in categories if str(c).strip()}
+            out = [e for e in out if entry_category(e) in allowed]
+        return out
+
     def get_summary(
         self, 
         start_date: Optional[datetime] = None, 
         end_date: Optional[datetime] = None, 
         days: int = 30,
         show_local: bool = True,
-        show_api: bool = True
+        show_api: bool = True,
+        categories: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         """Get aggregated usage summary for a date range or last X days."""
         if not start_date:
             start_date = datetime.utcnow() - timedelta(days=days)
         
-        entries = self._get_entries_for_range(start_date, end_date)
-        
-        # Apply provider filtering
-        if not show_local or not show_api:
-            entries = [
-                e for e in entries 
-                if (show_local and e.get("provider") == "local") or 
-                   (show_api and e.get("provider") != "local")
-            ]
+        entries = self._filter_entries(
+            self._get_entries_for_range(start_date, end_date),
+            show_local=show_local,
+            show_api=show_api,
+            categories=categories,
+        )
 
         if not entries:
             return {
@@ -225,6 +263,7 @@ class UsageTracker:
                 "total_cost": 0.0,
                 "by_provider": {},
                 "by_model": {},
+                "by_category": {},
                 "success_rate": 0.0,
                 "since": start_date.isoformat() + "Z"
             }
@@ -234,6 +273,9 @@ class UsageTracker:
             "calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
             "tokens": 0, "input_cost": 0.0, "output_cost": 0.0, "cost": 0.0
         })
+        by_category = defaultdict(lambda: {
+            "calls": 0, "tokens": 0, "prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0
+        })
         total_tokens = 0
         total_input_cost = 0.0
         total_output_cost = 0.0
@@ -242,6 +284,7 @@ class UsageTracker:
         for entry in entries:
             p = entry.get("provider", "unknown")
             m = entry.get("model", "unknown")
+            cat = entry_category(entry)
             t = entry.get("total_tokens", 0)
             pt = entry.get("prompt_tokens", 0)
             ct = entry.get("completion_tokens", 0)
@@ -262,6 +305,12 @@ class UsageTracker:
             by_model[m]["output_cost"] += oc
             by_model[m]["cost"] += c
 
+            by_category[cat]["calls"] += 1
+            by_category[cat]["tokens"] += t
+            by_category[cat]["prompt_tokens"] += pt
+            by_category[cat]["completion_tokens"] += ct
+            by_category[cat]["cost"] += c
+
             total_tokens += t
             total_input_cost += ic
             total_output_cost += oc
@@ -277,6 +326,8 @@ class UsageTracker:
             v["input_cost"] = round(v["input_cost"], 6)
             v["output_cost"] = round(v["output_cost"], 6)
             v["cost"] = round(v["cost"], 6)
+        for v in by_category.values():
+            v["cost"] = round(v["cost"], 6)
 
         return {
             "total_calls": len(entries),
@@ -286,6 +337,7 @@ class UsageTracker:
             "total_cost": round(total_input_cost + total_output_cost, 6),
             "by_provider": dict(by_provider),
             "by_model": dict(by_model),
+            "by_category": dict(by_category),
             "success_rate": round(successes / len(entries) * 100, 1) if entries else 0,
             "since": entries[0].get("timestamp") if entries else start_date.isoformat() + "Z"
         }
@@ -361,17 +413,23 @@ class UsageTracker:
             "total_cost": round(total_input_cost + total_output_cost, 6)
         }
 
-    def get_history(self, limit: int = 100, start_date: Optional[datetime] = None, end_date: Optional[datetime] = None, show_local: bool = True, show_api: bool = True) -> List[Dict[str, Any]]:
+    def get_history(
+        self,
+        limit: int = 100,
+        start_date: Optional[datetime] = None,
+        end_date: Optional[datetime] = None,
+        show_local: bool = True,
+        show_api: bool = True,
+        categories: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
         """Get recent usage entries (newest first)."""
         if start_date:
-            entries = self._get_entries_for_range(start_date, end_date)
-            # Filter providers
-            if not show_local or not show_api:
-                entries = [
-                    e for e in entries 
-                    if (show_local and e.get("provider") == "local") or 
-                       (show_api and e.get("provider") != "local")
-                ]
+            entries = self._filter_entries(
+                self._get_entries_for_range(start_date, end_date),
+                show_local=show_local,
+                show_api=show_api,
+                categories=categories,
+            )
             entries = list(reversed(entries))[:limit]
         else:
             all_recent = []
@@ -380,13 +438,12 @@ class UsageTracker:
                 dt = now - timedelta(days=i)
                 day_logs = self._load_day_logs(dt)
                 if day_logs:
-                    # Filter providers
-                    if not show_local or not show_api:
-                        day_logs = [
-                            e for e in day_logs 
-                            if (show_local and e.get("provider") == "local") or 
-                               (show_api and e.get("provider") != "local")
-                        ]
+                    day_logs = self._filter_entries(
+                        day_logs,
+                        show_local=show_local,
+                        show_api=show_api,
+                        categories=categories,
+                    )
                     if day_logs:
                         all_recent.extend(reversed(day_logs))
                         if len(all_recent) >= limit:
@@ -463,9 +520,17 @@ class UsageTracker:
         if routing_reason: result["routing_reason"] = routing_reason
         return result
 
-    def get_cost_by_model(self, start_date: Optional[datetime] = None, end_date: Optional[datetime] = None, days: int = 30, show_local: bool = True, show_api: bool = True) -> Dict[str, Any]:
+    def get_cost_by_model(
+        self,
+        start_date: Optional[datetime] = None,
+        end_date: Optional[datetime] = None,
+        days: int = 30,
+        show_local: bool = True,
+        show_api: bool = True,
+        categories: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
         """Get cost breakdown by model for chart data."""
-        summary = self.get_summary(start_date, end_date, days, show_local=show_local, show_api=show_api)
+        summary = self.get_summary(start_date, end_date, days, show_local=show_local, show_api=show_api, categories=categories)
         models = []
         for model_name, data in summary.get("by_model", {}).items():
             models.append({
@@ -477,9 +542,17 @@ class UsageTracker:
         models.sort(key=lambda x: x["total_cost"], reverse=True)
         return {"models": models}
 
-    def get_tokens_by_model(self, start_date: Optional[datetime] = None, end_date: Optional[datetime] = None, days: int = 30, show_local: bool = True, show_api: bool = True) -> Dict[str, Any]:
+    def get_tokens_by_model(
+        self,
+        start_date: Optional[datetime] = None,
+        end_date: Optional[datetime] = None,
+        days: int = 30,
+        show_local: bool = True,
+        show_api: bool = True,
+        categories: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
         """Get token breakdown by model for chart data."""
-        summary = self.get_summary(start_date, end_date, days, show_local=show_local, show_api=show_api)
+        summary = self.get_summary(start_date, end_date, days, show_local=show_local, show_api=show_api, categories=categories)
         models = []
         for model_name, data in summary.get("by_model", {}).items():
             models.append({
@@ -491,22 +564,29 @@ class UsageTracker:
         models.sort(key=lambda x: x["total_tokens"], reverse=True)
         return {"models": models}
 
-    def get_hourly_breakdown(self, hours: Optional[int] = 24, start_date: Optional[datetime] = None, end_date: Optional[datetime] = None, show_local: bool = True, show_api: bool = True) -> List[Dict[str, Any]]:
+    def get_hourly_breakdown(
+        self,
+        hours: Optional[int] = 24,
+        start_date: Optional[datetime] = None,
+        end_date: Optional[datetime] = None,
+        show_local: bool = True,
+        show_api: bool = True,
+        categories: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
         """Get token usage broken down by hour for chart data."""
         if start_date:
             entries = self._get_entries_for_range(start_date, end_date)
-            # Filter providers
-            if not show_local or not show_api:
-                entries = [
-                    e for e in entries 
-                    if (show_local and e.get("provider") == "local") or 
-                       (show_api and e.get("provider") != "local")
-                ]
             cutoff_dt = start_date
         else:
-            days_to_load = (hours // 24) + 1
-            cutoff_dt = datetime.utcnow() - timedelta(hours=hours)
+            cutoff_dt = datetime.utcnow() - timedelta(hours=hours or 24)
             entries = self._get_entries_for_range(cutoff_dt)
+
+        entries = self._filter_entries(
+            entries,
+            show_local=show_local,
+            show_api=show_api,
+            categories=categories,
+        )
         
         cutoff_str = cutoff_dt.isoformat() + "Z"
         buckets = defaultdict(lambda: {"tokens": 0, "calls": 0, "cost": 0.0})
@@ -549,6 +629,7 @@ class UsageTracker:
         end_date: Optional[datetime] = None,
         show_local: bool = True,
         show_api: bool = True,
+        categories: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Return cost/tokens/calls grouped by calendar day.
 
@@ -561,12 +642,12 @@ class UsageTracker:
             cutoff_dt = datetime.utcnow() - timedelta(days=days)
             entries = self._get_entries_for_range(cutoff_dt)
 
-        if not show_local or not show_api:
-            entries = [
-                e for e in entries
-                if (show_local and e.get("provider") == "local") or
-                   (show_api and e.get("provider") != "local")
-            ]
+        entries = self._filter_entries(
+            entries,
+            show_local=show_local,
+            show_api=show_api,
+            categories=categories,
+        )
 
         buckets: Dict[str, Dict] = defaultdict(
             lambda: {"tokens": 0, "calls": 0, "cost": 0.0,
@@ -646,4 +727,115 @@ class UsageTracker:
             "total_tokens": total_tokens,
             "total_cost":   round(total_cost, 6),
             "by_model":     dict(by_model),
+        }
+
+    def get_3d_summary(
+        self,
+        start_date: Optional[datetime] = None,
+        end_date:   Optional[datetime] = None,
+        days:       int = 30,
+        show_local: bool = True,
+        show_api:   bool = True,
+    ) -> Dict[str, Any]:
+        """Return aggregated stats for local/API 3D generation and texturing calls."""
+        if not start_date:
+            start_date = datetime.utcnow() - timedelta(days=days)
+
+        entries = self._filter_entries(
+            self._get_entries_for_range(start_date, end_date),
+            show_local=show_local,
+            show_api=show_api,
+            categories=["3d"],
+        )
+
+        if not entries:
+            return {
+                "total_calls": 0,
+                "gen_calls": 0,
+                "texture_calls": 0,
+                "total_tokens": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_cost": 0.0,
+                "avg_duration_ms": 0.0,
+                "by_model": {},
+            }
+
+        by_model: Dict[str, Dict[str, Any]] = defaultdict(
+            lambda: {
+                "calls": 0,
+                "gen_calls": 0,
+                "texture_calls": 0,
+                "tokens": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "cost": 0.0,
+                "duration_ms_sum": 0.0,
+                "duration_count": 0,
+                "avg_duration_ms": 0.0,
+            }
+        )
+        gen_calls = 0
+        texture_calls = 0
+        total_tokens = 0
+        prompt_tokens = 0
+        completion_tokens = 0
+        total_cost = 0.0
+        dur_sum = 0.0
+        dur_count = 0
+
+        for e in entries:
+            m = e.get("model", "unknown")
+            op = str(e.get("operation") or "").lower()
+            is_tex = op == "3d_texture"
+            pt = int(e.get("prompt_tokens", 0) or 0)
+            ct = int(e.get("completion_tokens", 0) or 0)
+            tok = int(e.get("total_tokens", 0) or (pt + ct))
+            _, _, cost = self._compute_entry_costs(e)
+            dur = e.get("duration_ms")
+
+            if is_tex:
+                texture_calls += 1
+                by_model[m]["texture_calls"] += 1
+            else:
+                gen_calls += 1
+                by_model[m]["gen_calls"] += 1
+
+            by_model[m]["calls"] += 1
+            by_model[m]["prompt_tokens"] += pt
+            by_model[m]["completion_tokens"] += ct
+            by_model[m]["tokens"] += tok
+            by_model[m]["cost"] += cost
+
+            total_tokens += tok
+            prompt_tokens += pt
+            completion_tokens += ct
+            total_cost += cost
+
+            if dur is not None:
+                try:
+                    d_val = float(dur)
+                    by_model[m]["duration_ms_sum"] += d_val
+                    by_model[m]["duration_count"] += 1
+                    dur_sum += d_val
+                    dur_count += 1
+                except (TypeError, ValueError):
+                    pass
+
+        for v in by_model.values():
+            dc = v.pop("duration_count", 0)
+            ds = v.pop("duration_ms_sum", 0.0)
+            v["avg_duration_ms"] = round(ds / dc, 1) if dc else 0.0
+            v["cost"] = round(v["cost"], 6)
+
+        return {
+            "total_calls": len(entries),
+            "gen_calls": gen_calls,
+            "texture_calls": texture_calls,
+            "total_tokens": total_tokens,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_cost": round(total_cost, 6),
+            "avg_duration_ms": round(dur_sum / dur_count, 1) if dur_count else 0.0,
+            "by_model": dict(by_model),
         }

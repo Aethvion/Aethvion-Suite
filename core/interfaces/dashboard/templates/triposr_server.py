@@ -4,6 +4,7 @@ Fast single-image-to-3D (stabilityai/TripoSR, ~6 GB VRAM).
 """
 import os
 import sys
+import time
 import base64
 import traceback
 import threading
@@ -183,9 +184,15 @@ async def generate(req: GenRequest):
 
         print(f"[triposr] /generate resolution={req.resolution}")
         device = "cuda" if torch.cuda.is_available() else "cpu"
+        t0 = time.perf_counter()
 
         with torch.no_grad():
             scene_codes = _model([image_rgb], device=device)
+
+        try:
+            tri_tokens = int(scene_codes.shape[1] * scene_codes.shape[3] * scene_codes.shape[4])
+        except Exception:
+            tri_tokens = 3072
 
         print("[triposr] Extracting mesh...")
         meshes = _model.extract_mesh(scene_codes, has_vertex_color=True, resolution=req.resolution)
@@ -197,9 +204,16 @@ async def generate(req: GenRequest):
         meshes[0].apply_transform(matrix)
 
         glb_bytes = meshes[0].export(file_type="glb")
-        print(f"[triposr] GLB size: {len(glb_bytes)/1024:.1f} KB")
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        usage = {
+            "prompt_tokens": 1025,
+            "completion_tokens": tri_tokens,
+            "total_tokens": 1025 + tri_tokens,
+            "duration_ms": duration_ms,
+        }
+        print(f"[triposr] GLB size: {len(glb_bytes)/1024:.1f} KB tokens={usage['total_tokens']}")
 
-        return {"success": True, "glb_base64": base64.b64encode(glb_bytes).decode()}
+        return {"success": True, "glb_base64": base64.b64encode(glb_bytes).decode(), "usage": usage}
     except Exception:
         tb = traceback.format_exc()
         print(f"[triposr] /generate failed:\n{tb}")

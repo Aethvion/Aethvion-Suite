@@ -5,6 +5,7 @@ Supports microsoft/TRELLIS.2-4B (O-Voxel full PBR) as well as existing TRELLIS v
 import io
 import os
 import sys
+import time
 import base64
 import inspect
 import threading
@@ -309,10 +310,19 @@ async def generate(req: GenRequest):
         if image.mode not in ("RGB", "RGBA"):
             image = image.convert("RGBA")
 
+        t0 = time.perf_counter()
+        active_voxels = None
         with _gpu_lock:
             if _engine_version == "trellis-2-4b":
                 print(f"[trellis-2] /generate (TRELLIS.2-4B) seed={req.seed} res={req.quality or req.resolution}")
                 outputs = _run_trellis2_pipeline(image, req)
+                try:
+                    mesh_obj = outputs[0] if isinstance(outputs, (list, tuple)) else outputs
+                    coords = getattr(mesh_obj, "coords", None)
+                    if coords is not None and hasattr(coords, "shape"):
+                        active_voxels = int(coords.shape[0])
+                except Exception:
+                    active_voxels = None
                 data, textured, note = _export_trellis2_glb(outputs, req)
             else:
                 print(f"[trellis-2] /generate (legacy v1) seed={req.seed}")
@@ -324,13 +334,31 @@ async def generate(req: GenRequest):
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-        print(f"[trellis-2] GLB size: {len(data) / 1024:.1f} KB textured={textured}")
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        res_str = str(req.quality or req.resolution or "1024")
+        if _engine_version == "trellis-2-4b":
+            in_tok = 1029 if res_str == "512" else 4101
+            vox = active_voxels if active_voxels is not None else {"512": 12288, "1536": 65536}.get(res_str, 28672)
+            out_tok = 4096 + int(vox) * (2 if textured else 1)
+        else:
+            in_tok = 1370
+            vox = active_voxels or 0
+            out_tok = 4096 + (16384 if textured else 8192)
+        usage = {
+            "prompt_tokens": in_tok,
+            "completion_tokens": out_tok,
+            "total_tokens": in_tok + out_tok,
+            "duration_ms": duration_ms,
+            "active_voxels": vox or None,
+        }
+        print(f"[trellis-2] GLB size: {len(data) / 1024:.1f} KB textured={textured} tokens={usage['total_tokens']}")
         return {
             "success": True,
             "glb_base64": base64.b64encode(data).decode(),
             "textured": textured,
             "note": note,
             "engine_version": _engine_version,
+            "usage": usage,
         }
     except Exception:
         tb = traceback.format_exc()

@@ -10,6 +10,30 @@ let _sparklineChart   = null;
 let _currentHistoryEntries = [];
 let _currentHourlyData     = null;
 
+const _ALL_CATEGORIES = ['chat', 'image', '3d', 'embedding'];
+
+function _getSelectedCategories() {
+    const boxes = [...document.querySelectorAll('.cat-pill input[data-cat]')];
+    if (!boxes.length) return [..._ALL_CATEGORIES];
+    return boxes.filter(b => b.checked).map(b => b.dataset.cat);
+}
+
+function _syncCategoryPills() {
+    const selected = _getSelectedCategories();
+    document.querySelectorAll('.cat-pill').forEach(pill => {
+        const chk = pill.querySelector('input[data-cat]');
+        pill.classList.toggle('active', Boolean(chk && chk.checked));
+    });
+    const allBtn = document.getElementById('usage-cat-all');
+    if (allBtn) allBtn.classList.toggle('active', selected.length === _ALL_CATEGORIES.length);
+
+    const soloBtn = document.getElementById('usage-3d-solo-btn');
+    if (soloBtn) {
+        const is3dOnly = selected.length === 1 && selected[0] === '3d';
+        soloBtn.textContent = is3dOnly ? 'Show All Types' : 'Filter to 3D Only';
+    }
+}
+
 const PROVIDER_COLORS = {
     google_ai:  '#4285F4',
     anthropic:  '#d97706',
@@ -42,9 +66,15 @@ async function loadUsageDashboard(startDate = null, endDate = null) {
             btn.classList.toggle('active', btn.dataset.preset === timeRange && !startDate)
         );
 
-        const filterQ  = `&local=${showLocal}&api=${showApi}`;
-        const rangeQ   = _buildRangeQuery(start, end, filterQ);
-        const tlHours  = timeRange === '1d' ? 24 : timeRange === '1m' ? 720 : timeRange === '3m' ? 2160 : 168;
+        const baseFilterQ = `&local=${showLocal}&api=${showApi}`;
+        const selectedCats = _getSelectedCategories();
+        const catQ = selectedCats.length === _ALL_CATEGORIES.length
+            ? ''
+            : `&categories=${encodeURIComponent(selectedCats.join(','))}`;
+        const filterQ   = baseFilterQ + catQ;
+        const baseRangeQ = _buildRangeQuery(start, end, baseFilterQ);
+        const rangeQ    = _buildRangeQuery(start, end, filterQ);
+        const tlHours   = timeRange === '1d' ? 24 : timeRange === '1m' ? 720 : timeRange === '3m' ? 2160 : 168;
         const timelineQ = (start || end) ? rangeQ : `?hours=${tlHours}${filterQ}`;
         const dailyDays = timeRange === '3m' ? 90 : timeRange === '1m' ? 30 : timeRange === 'total' ? 365 : 14;
 
@@ -65,16 +95,18 @@ async function loadUsageDashboard(startDate = null, endDate = null) {
             fetch(`/api/usage/tokens-by-model${rangeQ}`),
             fetch(`/api/usage/daily?days=${dailyDays}${filterQ}`),
             fetch(`/api/usage/embedding${rangeQ}`),
+            fetch(`/api/usage/3d${baseRangeQ}`),
         ];
         if (prevRangeQ) requests.push(fetch(`/api/usage/summary${prevRangeQ}`));
 
         const responses  = await Promise.all(requests);
-        const [summary, history, hourly, costModel, tokensModel, daily, embedding] =
-            await Promise.all(responses.slice(0, 7).map(r => r.json()));
-        const prevSummary = prevRangeQ ? await responses[7]?.json() : null;
+        const [summary, history, hourly, costModel, tokensModel, daily, embedding, data3d] =
+            await Promise.all(responses.slice(0, 8).map(r => r.json()));
+        const prevSummary = prevRangeQ ? await responses[8]?.json() : null;
 
         _currentHourlyData     = hourly;
         _currentHistoryEntries = history.entries || [];
+        _syncCategoryPills();
 
         // Zero usage renders blank charts that look like a loading failure —
         // show an explicit empty state instead.
@@ -96,6 +128,7 @@ async function loadUsageDashboard(startDate = null, endDate = null) {
         _renderTokensByModel(tokensModel);
         _renderModelTable(summary);
         _renderRecentTable(_currentHistoryEntries);
+        _render3DSection(data3d);
         _renderEmbeddingSection(embedding);
 
         if (!window._usageListenersReady) { _setupListeners(); window._usageListenersReady = true; }
@@ -128,7 +161,7 @@ function _toggleEmptyState(isEmpty) {
             `<div class="ae-empty-icon"><i class="fas fa-chart-bar"></i></div>` +
             `<div class="ae-empty-title">No usage in this period</div>` +
             `<div class="ae-empty-desc">Calls appear here as soon as a model handles a request. ` +
-            `Try a wider date range or check the Local / API filters above.</div>` +
+            `Try a wider date range or check the Local / API / Category filters above.</div>` +
             `</div>`;
         dash.querySelector('.usage-controls-row')?.insertAdjacentElement('afterend', empty);
     }
@@ -162,6 +195,40 @@ function _setupListeners() {
     document.getElementById('usage-toggle-api')?.addEventListener('change',   () => loadUsageDashboard());
     document.getElementById('usage-refresh-btn')?.addEventListener('click',   () => loadUsageDashboard());
     document.getElementById('usage-export-btn')?.addEventListener('click',    () => _exportCSV());
+
+    document.getElementById('usage-cat-all')?.addEventListener('click', () => {
+        document.querySelectorAll('.cat-pill input[data-cat]').forEach(cb => { cb.checked = true; });
+        _syncCategoryPills();
+        loadUsageDashboard();
+    });
+
+    document.querySelectorAll('.cat-pill').forEach(pill => {
+        const cb = pill.querySelector('input[data-cat]');
+        pill.addEventListener('click', e => {
+            if (!e.shiftKey || !cb) return;
+            e.preventDefault();
+            const cat = cb.dataset.cat;
+            document.querySelectorAll('.cat-pill input[data-cat]').forEach(other => {
+                other.checked = other.dataset.cat === cat;
+            });
+            _syncCategoryPills();
+            loadUsageDashboard();
+        });
+        cb?.addEventListener('change', () => {
+            _syncCategoryPills();
+            loadUsageDashboard();
+        });
+    });
+
+    document.getElementById('usage-3d-solo-btn')?.addEventListener('click', () => {
+        const selected = _getSelectedCategories();
+        const is3dOnly = selected.length === 1 && selected[0] === '3d';
+        document.querySelectorAll('.cat-pill input[data-cat]').forEach(cb => {
+            cb.checked = is3dOnly ? true : cb.dataset.cat === '3d';
+        });
+        _syncCategoryPills();
+        loadUsageDashboard();
+    });
 
     document.getElementById('usage-calls-search')?.addEventListener('input', e =>
         _renderRecentTable(_currentHistoryEntries, e.target.value)
@@ -375,26 +442,33 @@ function _renderDailyChart(dailyData) {
     if (!ctx || typeof Chart === 'undefined') return;
     if (_dailyChart) _dailyChart.destroy();
 
-    const days   = dailyData?.days || [];
-    const labels = days.map(d => new Date(d.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }));
-    const costs  = days.map(d => d.cost);
-    const maxC   = Math.max(...costs, 0.000001);
+    const days     = dailyData?.days || [];
+    const labels   = days.map(d => new Date(d.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }));
+    const costs    = days.map(d => d.cost || 0);
+    const hasCost  = Math.max(...costs, 0) > 0;
+    const values   = hasCost ? costs : days.map(d => d.tokens || 0);
+    const maxV     = Math.max(...values, hasCost ? 0.000001 : 1);
+    const fmtVal   = hasCost ? v => formatCost(v) : v => `${formatNumber(v)} tokens`;
+    const fmtTick  = hasCost ? v => formatCost(v) : v => formatNumber(v);
+    _setText('usage-daily-title', hasCost ? 'Daily Spend' : 'Daily Tokens');
 
     _dailyChart = new Chart(ctx, {
         type: 'bar',
-        data: { labels, datasets: [{ label: 'Daily Cost', data: costs,
-            backgroundColor: costs.map(c => {
-                const t = Math.min(c / maxC, 1);
-                return `rgba(${Math.round(100 + 155 * t)},${Math.round(139 - 100 * t)},${Math.round(250 - 100 * t)},0.75)`;
+        data: { labels, datasets: [{ label: hasCost ? 'Daily Cost' : 'Daily Tokens', data: values,
+            backgroundColor: values.map(v => {
+                const t = Math.min(v / maxV, 1);
+                return hasCost
+                    ? `rgba(${Math.round(100 + 155 * t)},${Math.round(139 - 100 * t)},${Math.round(250 - 100 * t)},0.75)`
+                    : `rgba(${Math.round(180 + 64 * t)},${Math.round(90 + 24 * t)},${Math.round(220 - 38 * t)},0.75)`;
             }),
             borderColor: 'transparent', borderRadius: 4, borderSkipped: false,
         }]},
         options: {
             responsive: true, maintainAspectRatio: false,
-            plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => ` ${formatCost(c.raw)}` } } },
+            plugins: { legend: { display: false }, tooltip: { callbacks: { label: c => ` ${fmtVal(c.raw)}` } } },
             scales: {
                 x: { ticks: { color: '#555', maxRotation: 0, autoSkip: true, maxTicksLimit: 20, font: { size: 10 } }, grid: { display: false } },
-                y: { ticks: { color: '#777', callback: v => formatCost(v) }, grid: { color: 'rgba(255,255,255,0.04)' } }
+                y: { ticks: { color: '#777', callback: fmtTick }, grid: { color: 'rgba(255,255,255,0.04)' } }
             }
         }
     });
@@ -426,21 +500,35 @@ function _renderHeatmap(dailyData) {
     const container = document.getElementById('usage-heatmap');
     if (!container) return;
 
-    const days      = dailyData?.days || [];
-    const costByDate = {};
-    days.forEach(d => { costByDate[d.date] = d.cost; });
-    const maxCost = Math.max(...Object.values(costByDate), 0.000001);
+    const days         = dailyData?.days || [];
+    const costByDate   = {};
+    const tokensByDate = {};
+    const callsByDate  = {};
+    let totalCostAll   = 0;
+    days.forEach(d => {
+        costByDate[d.date]   = d.cost   || 0;
+        tokensByDate[d.date] = d.tokens || 0;
+        callsByDate[d.date]  = d.calls  || 0;
+        totalCostAll += d.cost || 0;
+    });
+    const useCost = totalCostAll > 0;
+    const maxMetric = useCost
+        ? Math.max(...Object.values(costByDate), 0.000001)
+        : Math.max(...Object.values(tokensByDate), ...Object.values(callsByDate), 1);
 
     // Build 364-day grid (52 weeks × 7 days), oldest first
     const today = new Date(); today.setHours(0, 0, 0, 0);
     const cells = [];
     for (let i = 363; i >= 0; i--) {
-        const d   = new Date(today);
+        const d      = new Date(today);
         d.setDate(d.getDate() - i);
-        const key  = d.toISOString().slice(0, 10);
-        const cost = costByDate[key] || 0;
-        const lvl  = cost > 0 ? Math.min(4, Math.ceil((cost / maxCost) * 4)) : 0;
-        cells.push({ date: key, cost, lvl });
+        const key    = d.toISOString().slice(0, 10);
+        const cost   = costByDate[key]   || 0;
+        const tokens = tokensByDate[key] || 0;
+        const calls  = callsByDate[key]  || 0;
+        const val    = useCost ? cost : (tokens || calls);
+        const lvl    = val > 0 ? Math.min(4, Math.ceil((val / maxMetric) * 4)) : 0;
+        cells.push({ date: key, cost, tokens, calls, lvl });
     }
 
     // Group into 52 columns (weeks)
@@ -459,9 +547,12 @@ function _renderHeatmap(dailyData) {
     }).join('');
 
     const weeksHTML = weeks.map(week =>
-        `<div class="hm-week">${week.map(c =>
-            `<div class="hm-cell lv${c.lvl}" title="${c.date}${c.cost > 0 ? ' · ' + formatCost(c.cost) : ''}"></div>`
-        ).join('')}</div>`
+        `<div class="hm-week">${week.map(c => {
+            const detail = c.cost > 0
+                ? ' · ' + formatCost(c.cost)
+                : (c.calls > 0 ? ` · ${formatNumber(c.tokens)} tokens · ${c.calls} calls` : '');
+            return `<div class="hm-cell lv${c.lvl}" title="${c.date}${detail}"></div>`;
+        }).join('')}</div>`
     ).join('');
 
     container.innerHTML =
@@ -533,7 +624,7 @@ function _renderModelTable(summary) {
 
     const arr = Object.entries(summary.by_model || {})
         .map(([model, d]) => ({ model, ...d }))
-        .sort((a, b) => b.cost - a.cost);
+        .sort((a, b) => (b.cost - a.cost) || (b.tokens - a.tokens));
 
     if (!arr.length) {
         tbody.innerHTML = `<tr><td colspan="9" style="padding:0;border:none;"><div class="ae-empty"><div class="ae-empty-icon"><i class="fas fa-chart-bar"></i></div><div class="ae-empty-title">No usage recorded yet</div><div class="ae-empty-desc">Usage data appears here after your first API call.</div></div></td></tr>`;
@@ -553,6 +644,41 @@ function _renderModelTable(summary) {
             <td class="cost-cell fw-600">${formatCost(m.cost || 0)}</td>
             <td class="mono-sm text-muted">${formatCost(avgCost)}</td>
         </tr>`;
+    }).join('');
+}
+
+function _render3DSection(data) {
+    const section = document.getElementById('usage-3d-section');
+    if (!section) return;
+
+    const calls   = data?.total_calls  || 0;
+    const tokens  = data?.total_tokens || 0;
+    const byModel = data?.by_model     || {};
+
+    section.style.display = calls > 0 ? '' : 'none';
+    if (calls === 0) return;
+
+    const avgMs = data?.avg_duration_ms || 0;
+    const durStr = avgMs > 0 ? `${(avgMs / 1000).toFixed(1)}s` : '—';
+    _setText('usage-3d-calls',      formatNumber(calls));
+    _setText('usage-3d-calls-sub',  `${data.gen_calls || 0} gen · ${data.texture_calls || 0} texture`);
+    _setText('usage-3d-tokens',     formatNumber(tokens));
+    _setText('usage-3d-tokens-sub', `↑ ${formatNumber(data.prompt_tokens || 0)} in · ↓ ${formatNumber(data.completion_tokens || 0)} out`);
+    _setText('usage-3d-duration',   durStr);
+    _setText('usage-3d-cost-sub',   `${formatCost(data.total_cost || 0)} (local GPU)`);
+
+    const rowsEl = document.getElementById('usage-3d-model-rows');
+    if (!rowsEl) return;
+
+    const sorted = Object.entries(byModel).sort((a, b) => (b[1].tokens || 0) - (a[1].tokens || 0));
+    rowsEl.innerHTML = sorted.map(([model, d]) => {
+        const mDur = d.avg_duration_ms > 0 ? `${(d.avg_duration_ms / 1000).toFixed(1)}s` : '—';
+        return `<div class="usage-embed-model-row">
+            <span class="usage-embed-model-name">${model}</span>
+            <span class="usage-embed-model-stat">${formatNumber(d.calls)} runs (${d.gen_calls || 0}g/${d.texture_calls || 0}t)</span>
+            <span class="usage-embed-model-stat cost-highlight">${formatNumber(d.tokens)} tokens</span>
+            <span class="usage-embed-model-stat">${mDur}</span>
+        </div>`;
     }).join('');
 }
 
@@ -592,46 +718,73 @@ function _renderRecentTable(entries, filter = '') {
     const tbody = document.getElementById('usage-recent-tbody');
     if (!tbody) return;
 
+    const SOURCE_LABELS = {
+        'worldsim':           'AethvionDB',
+        'aethviondb':         'AethvionDB',
+        'chat':               'Chat',
+        'agents':             'Code',
+        'code_ide':           'Code IDE',
+        'explained':          'Explained',
+        'companions':         'Companions',
+        'lyra':               'Lyra',
+        'axiom':              'Axiom',
+        '3d_studio':          '3D Studio',
+        'automate-3d':        'Automate 3D',
+        'image_studio':       'Image Studio',
+        'automate-image':     'Automate Image',
+        'automate-execution': 'Automate',
+    };
+    const OP_LABELS = {
+        'chat':        'Chat',
+        'image_gen':   'Image',
+        'image_edit':  'Image',
+        '3d_gen':      '3D Gen',
+        '3d_texture':  '3D Texture',
+        'embedding':   'Embed',
+    };
+
     let rows = entries;
     if (filter) {
         const q = filter.toLowerCase();
-        rows = entries.filter(e =>
-            (e.model    || '').toLowerCase().includes(q) ||
-            (e.source   || '').toLowerCase().includes(q) ||
-            (e.provider || '').toLowerCase().includes(q)
-        );
+        rows = entries.filter(e => {
+            const opRaw = (e.operation || 'chat').toLowerCase();
+            const opTxt = (OP_LABELS[opRaw] || opRaw).toLowerCase();
+            return (
+                (e.model    || '').toLowerCase().includes(q) ||
+                (e.source   || '').toLowerCase().includes(q) ||
+                (e.provider || '').toLowerCase().includes(q) ||
+                opRaw.includes(q) ||
+                opTxt.includes(q)
+            );
+        });
     }
 
     if (!rows.length) {
         tbody.innerHTML = filter
-            ? `<tr><td colspan="7" style="padding:0;border:none;"><div class="ae-empty" style="min-height:100px;padding:1.5rem;"><div class="ae-empty-icon" style="width:36px;height:36px;font-size:0.9rem;"><i class="fas fa-search"></i></div><div class="ae-empty-title" style="font-size:0.85rem;">No matches for "${filter}"</div></div></td></tr>`
-            : `<tr><td colspan="7" style="padding:0;border:none;"><div class="ae-empty"><div class="ae-empty-icon"><i class="fas fa-history"></i></div><div class="ae-empty-title">No API calls recorded yet</div><div class="ae-empty-desc">Recent calls will appear here after your first interaction.</div></div></td></tr>`;
+            ? `<tr><td colspan="8" style="padding:0;border:none;"><div class="ae-empty" style="min-height:100px;padding:1.5rem;"><div class="ae-empty-icon" style="width:36px;height:36px;font-size:0.9rem;"><i class="fas fa-search"></i></div><div class="ae-empty-title" style="font-size:0.85rem;">No matches for "${filter}"</div></div></td></tr>`
+            : `<tr><td colspan="8" style="padding:0;border:none;"><div class="ae-empty"><div class="ae-empty-icon"><i class="fas fa-history"></i></div><div class="ae-empty-title">No API calls recorded yet</div><div class="ae-empty-desc">Recent calls will appear here after your first interaction.</div></div></td></tr>`;
         return;
     }
 
-    // Human-readable display names for internal source identifiers
-    const SOURCE_LABELS = {
-        'worldsim':  'AethvionDB',
-        'chat':      'Chat',
-        'agents':    'Code',
-        'code_ide':  'Code IDE',
-        'explained': 'Explained',
-        'companions':'Companions',
-        'lyra':      'Lyra',
-        'axiom':     'Axiom',
-    };
-
     tbody.innerHTML = rows.slice(0, 100).map(e => {
-        const dt       = new Date(e.timestamp);
-        const time     = dt.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
-        const prov     = e.provider || 'unknown';
-        const src      = e.source   || 'chat';
-        const srcLabel = SOURCE_LABELS[src] || src;
-        const total    = (e.input_cost || 0) + (e.output_cost || 0);
-        const approx   = e.tokens_estimated ? '<span class="approx" title="Estimated">~</span>' : '';
+        const dt        = new Date(e.timestamp);
+        const time      = dt.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+        const prov      = e.provider || 'unknown';
+        const src       = e.source   || 'chat';
+        const srcSlug   = src.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+        const srcLabel  = SOURCE_LABELS[src] || src;
+        const op        = (e.operation || 'chat').toLowerCase();
+        const opSlug    = op.replace(/[^a-z0-9]+/g, '-');
+        const opLabel   = OP_LABELS[op] || e.operation || 'Chat';
+        const total     = (e.input_cost || 0) + (e.output_cost || 0);
+        const approxTip = e.token_unit === '3d_tokens'
+            ? 'Estimated visual/3D latent tokens'
+            : (e.token_unit === 'image_tokens' ? 'Estimated image latent tokens' : 'Estimated');
+        const approx    = e.tokens_estimated ? `<span class="approx" title="${approxTip}">~</span>` : '';
         return `<tr>
             <td class="mono-sm">${time}</td>
-            <td><span class="source-badge ${src}">${srcLabel}</span></td>
+            <td><span class="source-badge ${src} src-${srcSlug}">${srcLabel}</span></td>
+            <td><span class="op-badge op-${opSlug}">${opLabel}</span></td>
             <td><span class="provider-badge ${prov}">${prov}</span></td>
             <td class="mono-sm text-muted model-cell" title="${e.model || ''}">${e.model || '?'}</td>
             <td>${formatNumber(e.prompt_tokens     || 0)}${approx}</td>
@@ -645,7 +798,7 @@ function _renderRecentTable(entries, filter = '') {
 
 function _exportCSV() {
     if (!_currentHistoryEntries.length) return;
-    const headers = ['timestamp','source','provider','model','prompt_tokens','completion_tokens','total_tokens','input_cost','output_cost','total_cost'];
+    const headers = ['timestamp','source','operation','provider','model','prompt_tokens','completion_tokens','total_tokens','input_cost','output_cost','total_cost'];
     const rows = _currentHistoryEntries.map(e =>
         headers.map(h => {
             if (h === 'total_cost') return ((e.input_cost || 0) + (e.output_cost || 0)).toFixed(6);

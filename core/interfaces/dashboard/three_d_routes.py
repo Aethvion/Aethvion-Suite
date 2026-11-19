@@ -54,6 +54,7 @@ class ThreeDGenerationRequest(BaseModel):
     texture_resolution: Optional[int] = None
     steps: Optional[int] = None
     extra_params: Optional[Dict[str, Any]] = None
+    source: str = "3d_studio"
 
 
 class ThreeDTextureRequest(BaseModel):
@@ -66,6 +67,7 @@ class ThreeDTextureRequest(BaseModel):
     remesh: bool = True
     decimation_target: int = 40000
     seed: Optional[int] = None
+    source: str = "3d_studio"
 
 class ThreeDAssetResponse(BaseModel):
     id: str
@@ -256,6 +258,132 @@ async def get_or_start_worker(model: str, wait_seconds: int = 600):
             return None, f"{model} failed to load: {_short_error(failure)} (full log: {_worker_log_path(model)})"
     return None, f"{model} failed to load (log: {_worker_log_path(model)})"
 
+def _estimate_3d_usage(
+    model: str,
+    operation: str,
+    *,
+    prompt: Optional[str] = None,
+    quality: str = "1024",
+    textured: bool = True,
+    max_num_view: Optional[int] = None,
+    texture_resolution: Optional[int] = None,
+    worker_usage: Optional[Dict[str, Any]] = None,
+    duration_ms: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compute or normalize visual + 3D latent token counts for local 3D runs."""
+    if isinstance(worker_usage, dict) and (
+        "prompt_tokens" in worker_usage or "completion_tokens" in worker_usage
+    ):
+        pt = int(worker_usage.get("prompt_tokens") or 0)
+        ct = int(worker_usage.get("completion_tokens") or 0)
+        tot = int(worker_usage.get("total_tokens") or (pt + ct))
+        dur = worker_usage.get("duration_ms")
+        out: Dict[str, Any] = {
+            "prompt_tokens": pt,
+            "completion_tokens": ct,
+            "total_tokens": tot,
+            "duration_ms": dur if dur is not None else duration_ms,
+        }
+        if worker_usage.get("active_voxels") is not None:
+            out["active_voxels"] = int(worker_usage["active_voxels"])
+        return out
+
+    m = (model or "").lower()
+    prompt_extra = max(1, len(prompt) // 4) if prompt else 0
+    if "hunyuan" in m:
+        views = max(6, min(12, int(max_num_view or 6)))
+        res = max(256, min(1024, int(texture_resolution or 512)))
+        paint_in = 1370
+        paint_out = 2 * views * ((res // 8) ** 2)
+        if operation == "3d_texture":
+            pt = paint_in + prompt_extra
+            ct = paint_out
+        else:
+            pt = 1370 + prompt_extra
+            ct = 4096
+            if textured:
+                pt += paint_in
+                ct += paint_out
+    elif "trellis" in m:
+        res_str = str(quality or "1024")
+        pt = (1029 if res_str == "512" else 4101) + prompt_extra
+        vox = {"512": 12288, "1536": 65536}.get(res_str, 28672)
+        ct = 4096 + vox * (2 if textured else 1)
+    elif "triposr" in m:
+        pt = 1025 + prompt_extra
+        ct = 3072
+    else:
+        pt = 1024 + prompt_extra
+        ct = 4096
+
+    return {
+        "prompt_tokens": pt,
+        "completion_tokens": ct,
+        "total_tokens": pt + ct,
+        "duration_ms": duration_ms,
+    }
+
+
+def _log_3d_usage(
+    *,
+    model: str,
+    trace_id: str,
+    operation: str,
+    source: str,
+    success: bool,
+    prompt: Optional[str] = None,
+    quality: str = "1024",
+    textured: bool = True,
+    max_num_view: Optional[int] = None,
+    texture_resolution: Optional[int] = None,
+    worker_usage: Optional[Dict[str, Any]] = None,
+    duration_ms: Optional[float] = None,
+) -> None:
+    """Record local 3D generation/texturing token usage without failing the caller."""
+    try:
+        from core.workspace.usage_tracker import get_usage_tracker  # noqa: PLC0415
+
+        usage = _estimate_3d_usage(
+            model,
+            operation,
+            prompt=prompt,
+            quality=quality,
+            textured=textured,
+            max_num_view=max_num_view,
+            texture_resolution=texture_resolution,
+            worker_usage=worker_usage,
+            duration_ms=duration_ms,
+        )
+        meta: Dict[str, Any] = {
+            "usage": {
+                "prompt_tokens": usage["prompt_tokens"],
+                "completion_tokens": usage["completion_tokens"],
+                "total_tokens": usage["total_tokens"],
+            },
+            "tokens_estimated": True,
+            "token_unit": "3d_tokens",
+            "textured": bool(textured),
+        }
+        if usage.get("duration_ms") is not None:
+            meta["duration_ms"] = round(float(usage["duration_ms"]), 1)
+        if usage.get("active_voxels") is not None:
+            meta["active_voxels"] = int(usage["active_voxels"])
+
+        get_usage_tracker().log_api_call(
+            provider="local",
+            model=model,
+            prompt=prompt or "",
+            response_content="",
+            trace_id=trace_id,
+            operation=operation,
+            success=success,
+            metadata=meta,
+            source=source or "3d_studio",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"[{trace_id}] 3D usage tracking skipped: {exc}")
+
+
 @router.post("/generate", response_model=ThreeDGenerationResponse)
 async def generate_3d_asset(req: ThreeDGenerationRequest):
     """Generate a 3D asset using the specified model (GPU-serialized across parallel branches)."""
@@ -297,14 +425,29 @@ async def generate_3d_asset(req: ThreeDGenerationRequest):
                 if v is not None and k not in ("image_base64",):
                     payload[k] = v
 
+        t0 = time.perf_counter()
         async with httpx.AsyncClient(timeout=900.0) as client:
             worker_res = await client.post(f"http://127.0.0.1:{port}/generate", json=payload)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
             if worker_res.status_code != 200:
                 try:
                     detail = worker_res.json().get("detail", "")
                 except ValueError:
                     detail = worker_res.text[:300]
+                _log_3d_usage(
+                    model=req.model,
+                    trace_id=trace_id,
+                    operation="3d_gen",
+                    source=req.source,
+                    success=False,
+                    prompt=req.prompt,
+                    quality=req.quality,
+                    textured=req.textured,
+                    max_num_view=req.max_num_view,
+                    texture_resolution=req.texture_resolution,
+                    duration_ms=elapsed_ms,
+                )
                 return ThreeDGenerationResponse(
                     success=False, error=f"{req.model} worker returned HTTP {worker_res.status_code}: {detail}")
 
@@ -312,6 +455,20 @@ async def generate_3d_asset(req: ThreeDGenerationRequest):
             if not result_data.get("success"):
                 full = result_data.get("error", "Unknown worker error")
                 logger.error(f"[{trace_id}] {req.model} generation failed:\n{full}")
+                _log_3d_usage(
+                    model=req.model,
+                    trace_id=trace_id,
+                    operation="3d_gen",
+                    source=req.source,
+                    success=False,
+                    prompt=req.prompt,
+                    quality=req.quality,
+                    textured=req.textured,
+                    max_num_view=req.max_num_view,
+                    texture_resolution=req.texture_resolution,
+                    worker_usage=result_data.get("usage"),
+                    duration_ms=elapsed_ms,
+                )
                 return ThreeDGenerationResponse(success=False, error=f"{req.model} generation failed: {_short_error(full)}")
             if not result_data.get("glb_base64"):
                 return ThreeDGenerationResponse(success=False, error=f"{req.model} returned no mesh")
@@ -331,6 +488,21 @@ async def generate_3d_asset(req: ThreeDGenerationRequest):
             logger.warning(f"Failed to save reference image: {e}")
 
         path = workspace.save_output(domain="ThreeD", filename=glb_subpath, content=glb_bytes, trace_id=trace_id)
+        textured_actual = bool(result_data.get("textured") if result_data.get("textured") is not None else req.textured)
+        _log_3d_usage(
+            model=req.model,
+            trace_id=trace_id,
+            operation="3d_gen",
+            source=req.source,
+            success=True,
+            prompt=req.prompt,
+            quality=req.quality,
+            textured=textured_actual,
+            max_num_view=req.max_num_view,
+            texture_resolution=req.texture_resolution,
+            worker_usage=result_data.get("usage"),
+            duration_ms=elapsed_ms,
+        )
         asset = ThreeDAssetResponse(
             id=trace_id,
             name=req.prompt if req.prompt else f"3D {req.model}",
@@ -382,12 +554,37 @@ async def texture_3d_asset(req: ThreeDTextureRequest):
             "decimation_target": req.decimation_target,
             "seed": req.seed if req.seed is not None else 42,
         }
+        t0 = time.perf_counter()
         async with httpx.AsyncClient(timeout=900.0) as client:
             worker_res = await client.post(f"http://127.0.0.1:{port}/texture", json=payload)
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             if worker_res.status_code != 200:
+                _log_3d_usage(
+                    model=req.model,
+                    trace_id=trace_id,
+                    operation="3d_texture",
+                    source=req.source,
+                    success=False,
+                    textured=True,
+                    max_num_view=req.max_num_view,
+                    texture_resolution=req.texture_resolution,
+                    duration_ms=elapsed_ms,
+                )
                 return ThreeDGenerationResponse(success=False, error=f"{req.model} /texture HTTP {worker_res.status_code}: {worker_res.text[:300]}")
             result_data = worker_res.json()
             if not result_data.get("success") or not result_data.get("glb_base64"):
+                _log_3d_usage(
+                    model=req.model,
+                    trace_id=trace_id,
+                    operation="3d_texture",
+                    source=req.source,
+                    success=False,
+                    textured=True,
+                    max_num_view=req.max_num_view,
+                    texture_resolution=req.texture_resolution,
+                    worker_usage=result_data.get("usage"),
+                    duration_ms=elapsed_ms,
+                )
                 return ThreeDGenerationResponse(success=False, error=_short_error(result_data.get("error", "No textured mesh returned")))
 
         now = datetime.now()
@@ -396,6 +593,18 @@ async def texture_3d_asset(req: ThreeDTextureRequest):
         glb_subpath = f"{base_subpath}/{req.model}_textured.glb"
         path = workspace.save_output(domain="ThreeD", filename=glb_subpath,
                                      content=base64.b64decode(result_data["glb_base64"]), trace_id=trace_id)
+        _log_3d_usage(
+            model=req.model,
+            trace_id=trace_id,
+            operation="3d_texture",
+            source=req.source,
+            success=True,
+            textured=True,
+            max_num_view=req.max_num_view,
+            texture_resolution=req.texture_resolution,
+            worker_usage=result_data.get("usage"),
+            duration_ms=elapsed_ms,
+        )
         asset = ThreeDAssetResponse(
             id=trace_id,
             name=f"Textured {req.model}",

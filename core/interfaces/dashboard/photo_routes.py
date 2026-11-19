@@ -208,6 +208,49 @@ class ImageGenerationRequest(BaseModel):
     action: str = "generate"
     input_image: Optional[str] = None
     mask_image: Optional[str] = None
+    source: str = "image_studio"
+
+
+def _log_image_usage(
+    *,
+    provider: str,
+    model: str,
+    prompt: str,
+    trace_id: str,
+    width: int,
+    height: int,
+    count: int,
+    source: str,
+    success: bool = True,
+) -> None:
+    """Record image generation token usage safely without disrupting callers."""
+    try:
+        from core.workspace.usage_tracker import get_usage_tracker  # noqa: PLC0415
+
+        tracker = get_usage_tracker()
+        pt = tracker.estimate_tokens(prompt)
+        ct = max(1, count) * ((max(64, width) // 8) * (max(64, height) // 8))
+        tracker.log_api_call(
+            provider=provider,
+            model=model,
+            prompt=prompt,
+            response_content="",
+            trace_id=trace_id,
+            operation="image_gen",
+            success=success,
+            metadata={
+                "usage": {
+                    "prompt_tokens": pt,
+                    "completion_tokens": ct,
+                    "total_tokens": pt + ct,
+                },
+                "tokens_estimated": True,
+                "token_unit": "image_tokens",
+            },
+            source=source or "image_studio",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"[{trace_id}] Image usage tracking skipped: {exc}")
 
 
 class ImageGenerationResponse(BaseModel):
@@ -441,6 +484,16 @@ async def generate_image(req: ImageGenerationRequest):
                     "size_bytes": len(img_bytes)
                 })
 
+            _log_image_usage(
+                provider="local",
+                model=local_ckpt.name,
+                prompt=req.prompt,
+                trace_id=trace_id,
+                width=width,
+                height=height,
+                count=len(saved_images),
+                source=req.source,
+            )
             return ImageGenerationResponse(
                 success=True,
                 images=saved_images,
@@ -495,6 +548,16 @@ async def generate_image(req: ImageGenerationRequest):
                         "size_bytes": len(img_bytes)
                     })
 
+                _log_image_usage(
+                    provider="local",
+                    model=req.model,
+                    prompt=req.prompt,
+                    trace_id=trace_id,
+                    width=width,
+                    height=height,
+                    count=len(saved_images),
+                    source=req.source,
+                )
                 return ImageGenerationResponse(
                     success=True,
                     images=saved_images,
@@ -591,6 +654,16 @@ async def generate_image(req: ImageGenerationRequest):
                 "size_bytes": len(img_bytes)
             })
 
+        _log_image_usage(
+            provider=response.provider,
+            model=response.model,
+            prompt=req.prompt,
+            trace_id=trace_id,
+            width=width,
+            height=height,
+            count=len(saved_images),
+            source=req.source,
+        )
         return ImageGenerationResponse(
             success=True,
             images=saved_images,

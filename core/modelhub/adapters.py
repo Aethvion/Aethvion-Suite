@@ -157,6 +157,7 @@ def call_suite_image(endpoint: dict, req: InvokeRequest) -> RawResult:
         cfg_scale=_num(p.get("cfg_scale"), 7.0),
         action=str(p.get("action") or ("img2img" if image_b64 and req.capability == "image.edit" else "generate")),
         input_image=image_b64 or None,
+        source="automate-image",
     )
     try:
         resp = _run_coro(photo_routes.generate_image(body))
@@ -198,6 +199,7 @@ def call_suite_3d(endpoint: dict, req: InvokeRequest) -> RawResult:
             remesh=p["remesh"] if "remesh" in p and p["remesh"] is not None else True,
             decimation_target=_num(p.get("decimation_target"), 40000, int),
             seed=_num(p.get("seed"), None, int),
+            source="automate-3d",
         )
         req.info(f"Running local 3D PBR texture worker '{model_id}'…")
         resp = _run_coro(three_d_routes.texture_3d_asset(tex_body))
@@ -228,6 +230,7 @@ def call_suite_3d(endpoint: dict, req: InvokeRequest) -> RawResult:
             texture_resolution=_num(p.get("texture_resolution"), None, int),
             steps=_num(p.get("steps"), None, int),
             extra_params={k: p[k] for k in extra_keys} or None,
+            source="automate-3d",
         )
         req.info(f"Starting local 3D worker '{model_id}' (first run loads the model and can take minutes)…")
         resp = _run_coro(three_d_routes.generate_3d_asset(body))

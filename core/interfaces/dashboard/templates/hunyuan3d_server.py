@@ -6,6 +6,7 @@ import gc
 import io
 import os
 import sys
+import time
 import types
 import base64
 import tempfile
@@ -334,6 +335,7 @@ async def generate(req: GenRequest):
             except Exception as exc:
                 print(f"[hunyuan3d] rembg warning: {exc}")
 
+        t0 = time.perf_counter()
         with _gpu_lock, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
             ref_path = os.path.join(tmpdir, "ref.png")
             shape_path = os.path.join(tmpdir, "shape.glb")
@@ -369,6 +371,8 @@ async def generate(req: GenRequest):
             final_path = shape_path
             textured_ok = False
             note = ""
+            paint_views = 0
+            paint_res = 0
 
             if req.textured:
                 if _PaintPipeline is None or _PaintConfig is None:
@@ -379,6 +383,8 @@ async def generate(req: GenRequest):
                     try:
                         _active_remesh_target = max(1000, int(req.decimation_target or 40000))
                         conf = _build_paint_config(req.max_num_view, req.texture_resolution, req.texture_size)
+                        paint_views = int(conf.max_selected_view_num)
+                        paint_res = int(conf.resolution)
                         paint_pipe = _PaintPipeline(conf)
                         out_path = paint_pipe(
                             mesh_path=shape_path,
@@ -406,12 +412,27 @@ async def generate(req: GenRequest):
             with open(final_path, "rb") as f:
                 data = f.read()
 
-        print(f"[hunyuan3d] GLB size: {len(data) / 1024:.1f} KB textured={textured_ok}")
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        in_tok = 1370 + (max(1, len(req.prompt) // 4) if req.prompt else 0)
+        out_tok = 4096
+        if textured_ok:
+            in_tok += 1370
+            out_tok += 2 * paint_views * ((paint_res // 8) ** 2)
+        usage = {
+            "prompt_tokens": in_tok,
+            "completion_tokens": out_tok,
+            "total_tokens": in_tok + out_tok,
+            "duration_ms": duration_ms,
+            "steps": int(req.steps or 50),
+            "views": paint_views if textured_ok else 0,
+        }
+        print(f"[hunyuan3d] GLB size: {len(data) / 1024:.1f} KB textured={textured_ok} tokens={usage['total_tokens']}")
         return {
             "success": True,
             "glb_base64": base64.b64encode(data).decode(),
             "textured": textured_ok,
             "note": note,
+            "usage": usage,
         }
     except Exception:
         _move_pipeline(_shape_pipeline, "cpu")
@@ -429,6 +450,7 @@ async def texture_mesh(req: TextureRequest):
         return {"success": False, "error": "Hunyuan3D Paint pipeline is unavailable (custom_rasterizer not installed)"}
     try:
         from PIL import Image
+        t0 = time.perf_counter()
         with _gpu_lock, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
             mesh_raw = req.mesh_base64.split(",", 1)[1] if "," in req.mesh_base64 else req.mesh_base64
             mesh_path = os.path.join(tmpdir, "input.glb")
@@ -455,9 +477,13 @@ async def texture_mesh(req: TextureRequest):
             tex_glb_path = tex_obj_path.replace(".obj", ".glb")
             global _active_remesh_target
             paint_pipe = None
+            paint_views = 6
+            paint_res = 512
             try:
                 _active_remesh_target = max(1000, int(req.decimation_target or 40000))
                 conf = _build_paint_config(req.max_num_view, req.texture_resolution, req.texture_size)
+                paint_views = int(conf.max_selected_view_num)
+                paint_res = int(conf.resolution)
                 paint_pipe = _PaintPipeline(conf)
                 out_path = paint_pipe(
                     mesh_path=mesh_path,
@@ -482,7 +508,22 @@ async def texture_mesh(req: TextureRequest):
             with open(final_path, "rb") as f:
                 data = f.read()
 
-        return {"success": True, "glb_base64": base64.b64encode(data).decode(), "textured": True}
+        duration_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        in_tok = 1370
+        out_tok = 2 * paint_views * ((paint_res // 8) ** 2)
+        usage = {
+            "prompt_tokens": in_tok,
+            "completion_tokens": out_tok,
+            "total_tokens": in_tok + out_tok,
+            "duration_ms": duration_ms,
+            "views": paint_views,
+        }
+        return {
+            "success": True,
+            "glb_base64": base64.b64encode(data).decode(),
+            "textured": True,
+            "usage": usage,
+        }
     except Exception:
         _free_cuda()
         tb = traceback.format_exc()
