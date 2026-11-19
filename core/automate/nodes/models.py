@@ -160,9 +160,22 @@ def model3d_generate(node: dict, inputs: dict[str, Any], ctx) -> dict[str, Any]:
 
 
 def model3d_texture(node: dict, inputs: dict[str, Any], ctx) -> dict[str, Any]:
+    p = node.get("properties", {})
+    if not _is_enabled(inputs, p):
+        from core.automate.executor import NodeSkipped  # noqa: PLC0415
+        raise NodeSkipped("3D texturing disabled")
     if require_input(ctx, node, inputs, "mesh", "mesh", _DATA_PORTS + ("mesh",)) is None:
-        return {**{p: None for p in _DATA_PORTS + ("mesh",)}, "error": "No mesh connected."}
-    out = _invoke(node, inputs, ctx, "mesh.texture", extra_params=_seed_param(node.get("properties", {})))
+        return {**{k: None for k in _DATA_PORTS + ("mesh",)}, "error": "No mesh connected."}
+
+    extra: dict[str, Any] = {
+        "max_num_view": int(p.get("max_num_view", 6) or 6),
+        "texture_resolution": int(p.get("texture_resolution", 512) or 512),
+        "texture_size": int(p.get("texture_size", 2048) or 2048),
+        "remesh": p.get("remesh", True) is not False,
+        "decimation_target": int(p.get("decimation_target", 40000) or 40000),
+    }
+    extra.update(_seed_param(p))
+    out = _invoke(node, inputs, ctx, "mesh.texture", extra_params=extra, default_endpoint="3d:hunyuan3d")
     out["mesh"] = out.get("asset")
     return out
 
@@ -352,6 +365,9 @@ def model3d_hunyuan(node: dict, inputs: dict[str, Any], ctx) -> dict[str, Any]:
         "pbr": textured,
         "max_num_view": int(p.get("max_num_view", 6) or 6),
         "texture_resolution": int(p.get("texture_resolution", 512) or 512),
+        "texture_size": int(p.get("texture_size", 2048) or 2048),
+        "remesh": p.get("remesh", True) is not False,
+        "decimation_target": int(p.get("decimation_target", 40000) or 40000),
         "steps": int(p.get("steps", 50) or 50),
     }
     extra.update(_seed_param(p))

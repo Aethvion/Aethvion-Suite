@@ -54,8 +54,50 @@
                         <input type="checkbox" checked id="tg-textured"> Textured
                     </label>
                     <label style="font-size:0.75rem; display:flex; align-items:center; gap:0.4rem; cursor:pointer;">
-                        <input type="checkbox" id="tg-pbr"> PBR Maps
+                        <input type="checkbox" checked id="tg-pbr"> PBR Maps
                     </label>
+                </div>
+            </div>
+
+            <!-- Hunyuan3D 2.1 Paint & Shape Settings -->
+            <div id="tg-hunyuan-settings" class="tg-group" style="display:none; gap:0.6rem;">
+                <div class="tg-group" style="margin:0;">
+                    <label class="tg-label">Shape Diffusion Steps</label>
+                    <input type="number" class="tg-input" id="tg-hy-steps" value="50" min="10" max="100" step="5">
+                </div>
+                <div id="tg-hy-paint-fields" style="display:flex; flex-direction:column; gap:0.6rem;">
+                    <div class="tg-group" style="margin:0;">
+                        <label class="tg-label">Paint Views</label>
+                        <select class="tg-select" id="tg-hy-views">
+                            <option value="6" selected>6 - Standard</option>
+                            <option value="8">8 - High Coverage</option>
+                            <option value="9">9 - Maximum</option>
+                        </select>
+                    </div>
+                    <div class="tg-group" style="margin:0;">
+                        <label class="tg-label">Paint View Resolution</label>
+                        <select class="tg-select" id="tg-hy-view-res">
+                            <option value="512" selected>512 - Standard</option>
+                            <option value="768">768 - High Detail</option>
+                        </select>
+                    </div>
+                    <div class="tg-group" style="margin:0;">
+                        <label class="tg-label">Baked Texture Size</label>
+                        <select class="tg-select" id="tg-hy-tex-size">
+                            <option value="512">512 px</option>
+                            <option value="1024">1024 px</option>
+                            <option value="2048" selected>2048 px</option>
+                        </select>
+                    </div>
+                    <div class="tg-group" style="margin:0;">
+                        <label style="font-size:0.75rem; display:flex; align-items:center; gap:0.4rem; cursor:pointer;">
+                            <input type="checkbox" checked id="tg-hy-remesh"> Remesh Before Paint
+                        </label>
+                    </div>
+                    <div class="tg-group" style="margin:0;">
+                        <label class="tg-label">Paint Target Faces</label>
+                        <input type="number" class="tg-input" id="tg-hy-faces" value="40000" min="5000" max="200000" step="5000">
+                    </div>
                 </div>
             </div>
             

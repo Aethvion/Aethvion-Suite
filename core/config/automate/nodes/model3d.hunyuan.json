@@ -72,17 +72,37 @@
     },
     {
       "key": "max_num_view",
-      "label": "Paint Views",
+      "label": "Paint Views (6-9)",
       "type": "number",
       "default": 6,
       "placeholder": "6"
     },
     {
       "key": "texture_resolution",
-      "label": "Texture Resolution",
+      "label": "Paint View Resolution",
       "type": "select",
       "default": "512",
       "options": ["512", "768"]
+    },
+    {
+      "key": "texture_size",
+      "label": "Baked Texture Size",
+      "type": "select",
+      "default": "2048",
+      "options": ["512", "1024", "2048"]
+    },
+    {
+      "key": "remesh",
+      "label": "Remesh Before Paint",
+      "type": "toggle",
+      "default": true
+    },
+    {
+      "key": "decimation_target",
+      "label": "Paint Target Faces",
+      "type": "number",
+      "default": 40000,
+      "placeholder": "40000"
     },
     {
       "key": "steps",

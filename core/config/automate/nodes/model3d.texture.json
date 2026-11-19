@@ -12,14 +12,19 @@
       "description": "The 3D model to texture."
     },
     {
+      "name": "image",
+      "label": "Reference Image",
+      "description": "Optional style or concept reference."
+    },
+    {
       "name": "prompt",
       "label": "Style Prompt",
       "description": "Description of the surface / material / style."
     },
     {
-      "name": "image",
-      "label": "Reference Image",
-      "description": "Optional style or concept reference."
+      "name": "enabled",
+      "label": "Enabled",
+      "description": "Optional boolean toggle to enable/skip texturing."
     },
     {
       "name": "params",
@@ -56,12 +61,52 @@
   ],
   "properties": [
     {
+      "key": "enabled",
+      "label": "Enabled",
+      "type": "toggle",
+      "default": true
+    },
+    {
       "key": "endpoint",
       "label": "Model",
       "type": "model_select",
       "source": "/api/modelhub/models?capability=mesh.texture",
-      "default": "",
-      "placeholder": "Select a texturing model…"
+      "default": "3d:hunyuan3d",
+      "placeholder": "3d:hunyuan3d"
+    },
+    {
+      "key": "max_num_view",
+      "label": "Paint Views (6-9)",
+      "type": "number",
+      "default": 6,
+      "placeholder": "6"
+    },
+    {
+      "key": "texture_resolution",
+      "label": "Paint View Resolution",
+      "type": "select",
+      "default": "512",
+      "options": ["512", "768"]
+    },
+    {
+      "key": "texture_size",
+      "label": "Baked Texture Size",
+      "type": "select",
+      "default": "2048",
+      "options": ["512", "1024", "2048"]
+    },
+    {
+      "key": "remesh",
+      "label": "Remesh Before Paint",
+      "type": "toggle",
+      "default": true
+    },
+    {
+      "key": "decimation_target",
+      "label": "Paint Target Faces",
+      "type": "number",
+      "default": 40000,
+      "placeholder": "40000"
     },
     {
       "key": "prompt",

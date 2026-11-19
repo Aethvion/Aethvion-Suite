@@ -666,11 +666,14 @@ def test_dual_image_to_3d_workflow_runs_both_and_supports_toggles(tmp_path):
                 node["properties"]["value"] = run_hunyuan
             elif nid in ("gen_trellis", "gen_hunyuan"):
                 node["properties"]["endpoint"] = "demo:mesh"
+            elif nid == "tex_hunyuan":
+                node["properties"]["endpoint"] = "demo:texture"
         return wf
 
     # 1. Both enabled -> both normalized meshes & inspection reports produced
     res_both = WorkflowExecutor(_patched_wf(True, True)).execute()
     assert res_both["ok"], res_both["node_errors"]
+    assert res_both["node_status"]["tex_hunyuan"] == "done"
     assert res_both["node_status"]["norm_trellis"] == "done"
     assert res_both["node_status"]["norm_hunyuan"] == "done"
     assert res_both["node_outputs"]["out_trellis_mesh"]["_display"]["kind"] == "mesh"
@@ -680,12 +683,13 @@ def test_dual_image_to_3d_workflow_runs_both_and_supports_toggles(tmp_path):
     res_tr = WorkflowExecutor(_patched_wf(True, False)).execute()
     assert res_tr["ok"], res_tr["node_errors"]
     assert res_tr["node_status"]["norm_trellis"] == "done"
-    for nid in ("gen_hunyuan", "norm_hunyuan", "check_hunyuan", "out_hunyuan_mesh", "out_hunyuan_report"):
+    for nid in ("gen_hunyuan", "tex_hunyuan", "norm_hunyuan", "check_hunyuan", "out_hunyuan_mesh", "out_hunyuan_report"):
         assert res_tr["node_status"][nid] == "skipped"
 
     # 3. Only Hunyuan enabled -> TRELLIS branch and its downstream nodes skipped cleanly
     res_hy = WorkflowExecutor(_patched_wf(False, True)).execute()
     assert res_hy["ok"], res_hy["node_errors"]
+    assert res_hy["node_status"]["tex_hunyuan"] == "done"
     assert res_hy["node_status"]["norm_hunyuan"] == "done"
     for nid in ("gen_trellis", "norm_trellis", "check_trellis", "out_trellis_mesh", "out_trellis_report"):
         assert res_hy["node_status"][nid] == "skipped"
@@ -815,16 +819,32 @@ def test_patch_custom_rasterizer_msvc(tmp_path):
         "torch::zeros({seq2pos.size() / 3, 3}, opts); long* nptr = t.data_ptr<long>();",
         encoding="utf-8",
     )
+    rs_body = (
+        "INT64 f = zbuffer[pix] % MAXINT;\n"
+        "if (f >= 0) {}\n"
+        "auto z_min = torch::ones({height, width}, INT64_options) * (long)maxint;\n"
+        "(INT64*)z_min.data_ptr<long>();"
+    )
     rs = kdir / "rasterizer.cpp"
-    rs.write_text("(INT64*)z_min.data_ptr<long>();", encoding="utf-8")
+    rs.write_text(rs_body, encoding="utf-8")
     rs_gpu = kdir / "rasterizer_gpu.cu"
-    rs_gpu.write_text("(INT64*)z_min.data_ptr<long>();", encoding="utf-8")
+    rs_gpu.write_text(
+        rs_body + "\nbarycentricFromImgcoordGPU<<<(width * height + 255)/256, 256>>>(args);",
+        encoding="utf-8",
+    )
 
     assert r._patch_custom_rasterizer_msvc(tmp_path) is True
     assert "static_cast<int64_t>(seq2pos.size() / 3), 3" in gn.read_text(encoding="utf-8")
     assert "int64_t* nptr = t.data_ptr<int64_t>();" in gn.read_text(encoding="utf-8")
-    assert "data_ptr<int64_t>()" in rs.read_text(encoding="utf-8")
-    assert "data_ptr<int64_t>()" in rs_gpu.read_text(encoding="utf-8")
+    for text in (rs.read_text(encoding="utf-8"), rs_gpu.read_text(encoding="utf-8")):
+        assert "data_ptr<int64_t>()" in text
+        assert "torch::full({height, width}, static_cast<int64_t>(maxint), INT64_options);" in text
+        assert "long long f = static_cast<long long>(zbuffer[pix] % MAXINT);" in text
+        assert "if (f >= 0 && f < num_faces) {" in text
+    assert (
+        "barycentricFromImgcoordGPU<<<(width * height + 255)/256, 256, 0, at::cuda::getCurrentCUDAStream()>>>("
+        in rs_gpu.read_text(encoding="utf-8")
+    )
     assert r._patch_custom_rasterizer_msvc(tmp_path) is False
 
 
@@ -888,3 +908,227 @@ def test_output_viewer_3d_node_passes_through_mesh():
     assert vout["mesh"]["kind"] == "mesh"
     assert vout["_viewer_3d"]["id"] == vout["mesh"]["id"]
     assert vout["_display"]["id"] == vout["mesh"]["id"]
+
+
+def test_model3d_texture_node_accepts_mesh_and_reference_image(tmp_path):
+    from PIL import Image
+
+    ref_img = tmp_path / "ref.png"
+    Image.new("RGBA", (64, 64), (200, 40, 60, 255)).save(ref_img)
+
+    # 1. Enabled -> produces textured mesh output passing through output.viewer_3d
+    wf = _wf(
+        [
+            _n("t", "trigger.manual"),
+            _n("gen", "model3d.generate", endpoint="demo:mesh", prompt="knight"),
+            _n("img", "input.image", image=str(ref_img)),
+            _n("tex", "model3d.texture", enabled=True, endpoint="demo:texture", max_num_view=6, texture_resolution="512"),
+            _n("view", "output.viewer_3d"),
+        ],
+        [
+            _trig("gen"),
+            _c("gen", "mesh", "tex", "mesh"),
+            _c("img", "image", "tex", "image"),
+            _c("tex", "mesh", "view", "mesh"),
+        ],
+    )
+    res = WorkflowExecutor(wf).execute()
+    assert res["ok"], res["node_errors"]
+    assert res["node_status"]["tex"] == "done"
+    assert res["node_outputs"]["view"]["mesh"]["kind"] == "mesh"
+
+    # 2. Disabled via enabled=False -> skips tex and downstream viewer cleanly
+    wf_off = json.loads(json.dumps(wf))
+    wf_off["id"] = "wf_tex_disabled"
+    wf_off["nodes"][3]["properties"]["enabled"] = False
+    res_off = WorkflowExecutor(wf_off).execute()
+    assert res_off["ok"], res_off["node_errors"]
+    assert res_off["node_status"]["tex"] == "skipped"
+    assert res_off["node_status"]["view"] == "skipped"
+
+
+def test_hunyuan_server_obj_to_glb_packs_pbr_maps(tmp_path, monkeypatch):
+    import importlib.util
+    import types
+    from PIL import Image
+
+    captured = {}
+
+    class _FakePBRMaterial:
+        def __init__(self, **kwargs):
+            captured["material_kwargs"] = kwargs
+
+    class _FakeTextureVisuals:
+        def __init__(self, uv=None, material=None):
+            captured["uv"] = uv
+            captured["material"] = material
+
+    class _FakeMesh:
+        def __init__(self):
+            self.visual = types.SimpleNamespace(uv=[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)])
+
+        def export(self, out_path):
+            captured["exported"] = out_path
+            with open(out_path, "wb") as f:
+                f.write(b"glTF\x02\x00\x00\x00")
+
+    fake_trimesh = types.ModuleType("trimesh")
+    fake_trimesh.load = lambda path, force=None, process=None: _FakeMesh()
+    fake_trimesh.visual = types.SimpleNamespace(
+        TextureVisuals=_FakeTextureVisuals,
+        material=types.SimpleNamespace(PBRMaterial=_FakePBRMaterial),
+    )
+    monkeypatch.setitem(sys.modules, "trimesh", fake_trimesh)
+
+    spec = importlib.util.spec_from_file_location(
+        "hunyuan3d_tpl_test",
+        "core/interfaces/dashboard/templates/hunyuan3d_server.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    obj_path = tmp_path / "textured.obj"
+    glb_path = tmp_path / "textured.glb"
+    obj_path.write_text(
+        "v 0 0 0\nv 1 0 0\nv 0 1 0\n"
+        "vt 0 0\nvt 1 0\nvt 0 1\n"
+        "f 1/1 2/2 3/3\n",
+        encoding="utf-8",
+    )
+    Image.new("RGB", (32, 32), (190, 30, 50)).save(tmp_path / "textured.jpg")
+    Image.new("L", (32, 32), 200).save(tmp_path / "textured_metallic.jpg")
+    Image.new("L", (32, 32), 80).save(tmp_path / "textured_roughness.jpg")
+
+    ok = mod._obj_to_glb_with_pbr(str(obj_path), str(glb_path))
+    assert ok is True
+    assert glb_path.is_file() and glb_path.stat().st_size > 0
+    assert captured["exported"] == str(glb_path)
+    kw = captured["material_kwargs"]
+    assert kw["baseColorTexture"] is not None
+    assert kw["metallicRoughnessTexture"] is not None
+    r_px, g_px, b_px = kw["metallicRoughnessTexture"].getpixel((0, 0))
+    assert r_px == 0
+    assert abs(g_px - 80) <= 2   # glTF Green = roughness
+    assert abs(b_px - 200) <= 2  # glTF Blue  = metallic
+    assert kw["metallicFactor"] == 1.0
+    assert kw["roughnessFactor"] == 1.0
+
+
+def test_model3d_hunyuan_and_texture_forward_paint_settings(tmp_path, monkeypatch):
+    from PIL import Image
+    from core.interfaces.dashboard import three_d_routes as r
+    from core.modelhub import registry
+
+    ref_img = tmp_path / "ref.png"
+    Image.new("RGBA", (64, 64), (120, 40, 200, 255)).save(ref_img)
+    fake_glb = tmp_path / "out.glb"
+    fake_glb.write_bytes(b"glTF\x02\x00\x00\x00")
+
+    monkeypatch.setattr(
+        registry,
+        "resolve",
+        lambda eid, cap="": {
+            "id": "3d:hunyuan3d",
+            "name": "Hunyuan3D 2.1 (PBR)",
+            "adapter": "suite-3d",
+            "capabilities": ["mesh.generate", "mesh.texture"],
+            "available": True,
+        },
+    )
+
+    seen_gen = []
+    seen_tex = []
+
+    async def fake_gen(req):
+        seen_gen.append(req)
+        return r.ThreeDGenerationResponse(
+            success=True,
+            textured=req.textured,
+            asset=r.ThreeDAssetResponse(
+                id="gen1",
+                name="gen1",
+                url="/api/3d/serve/gen1.glb",
+                path=str(fake_glb),
+                model="hunyuan3d",
+                size_bytes=fake_glb.stat().st_size,
+                created_at="2026-01-01T00:00:00",
+            ),
+        )
+
+    async def fake_tex(req):
+        seen_tex.append(req)
+        return r.ThreeDGenerationResponse(
+            success=True,
+            textured=True,
+            asset=r.ThreeDAssetResponse(
+                id="tex1",
+                name="tex1",
+                url="/api/3d/serve/tex1.glb",
+                path=str(fake_glb),
+                model="hunyuan3d",
+                size_bytes=fake_glb.stat().st_size,
+                created_at="2026-01-01T00:00:00",
+            ),
+        )
+
+    monkeypatch.setattr(r, "generate_3d_asset", fake_gen)
+    monkeypatch.setattr(r, "texture_3d_asset", fake_tex)
+
+    wf = _wf(
+        [
+            _n("t", "trigger.manual"),
+            _n("img", "input.image", image=str(ref_img)),
+            _n(
+                "hy",
+                "model3d.hunyuan",
+                endpoint="3d:hunyuan3d",
+                textured=True,
+                max_num_view=8,
+                texture_resolution="768",
+                texture_size="1024",
+                remesh=False,
+                decimation_target=60000,
+                steps=30,
+                seed="7",
+            ),
+            _n(
+                "tx",
+                "model3d.texture",
+                endpoint="3d:hunyuan3d",
+                max_num_view=9,
+                texture_resolution="768",
+                texture_size="2048",
+                remesh=True,
+                decimation_target=55000,
+                seed="11",
+            ),
+        ],
+        [
+            _trig("hy"),
+            _c("img", "image", "hy", "image"),
+            _c("hy", "mesh", "tx", "mesh"),
+            _c("img", "image", "tx", "image"),
+        ],
+    )
+    res = WorkflowExecutor(wf).execute()
+    assert res["ok"], res["node_errors"]
+
+    assert len(seen_gen) == 1
+    g = seen_gen[0]
+    assert g.textured is True
+    assert g.max_num_view == 8
+    assert g.texture_resolution == 768
+    assert g.texture_size == 1024
+    assert g.remesh is False
+    assert g.decimation_target == 60000
+    assert g.steps == 30
+    assert g.seed == 7
+
+    assert len(seen_tex) == 1
+    tx = seen_tex[0]
+    assert tx.max_num_view == 9
+    assert tx.texture_resolution == 768
+    assert tx.texture_size == 2048
+    assert tx.remesh is True
+    assert tx.decimation_target == 55000
+    assert tx.seed == 11

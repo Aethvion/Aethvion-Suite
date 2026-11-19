@@ -101,11 +101,52 @@ try:
         from textureGenPipeline import Hunyuan3DPaintPipeline as _PP, Hunyuan3DPaintConfig as _PC
         _PaintPipeline = _PP
         _PaintConfig = _PC
+        import textureGenPipeline as _tgp_mod
+        import huggingface_hub as _hf_hub_mod
+        import utils.simplify_mesh_utils as _smu_mod
         if not _HAS_REAL_BPY:
-            import textureGenPipeline as _tgp_mod
             import DifferentiableRenderer.mesh_utils as _mu_mod
             _tgp_mod.convert_obj_to_glb = _obj_to_glb_with_pbr
             _mu_mod.convert_obj_to_glb = _obj_to_glb_with_pbr
+
+        # Allow local downloaded weights directories without triggering HF repo-id validation
+        _orig_snapshot_download = _hf_hub_mod.snapshot_download
+
+        def _local_or_hf_snapshot_download(repo_id, *args, **kwargs):
+            if isinstance(repo_id, str) and os.path.isdir(repo_id):
+                return repo_id
+            return _orig_snapshot_download(repo_id, *args, **kwargs)
+
+        _hf_hub_mod.snapshot_download = _local_or_hf_snapshot_download
+
+        # Compatibility fix for trimesh 5.x where simplify_quadric_decimation(percent) takes float positionally
+        def _safe_mesh_simplify_trimesh(inputpath, outputpath, target_count=None):
+            import pymeshlab
+            import trimesh
+
+            limit = max(1000, int(target_count if target_count is not None else _active_remesh_target))
+            ms = pymeshlab.MeshSet()
+            if str(inputpath).lower().endswith(".glb"):
+                ms.load_new_mesh(inputpath, load_in_a_single_layer=True)
+            else:
+                ms.load_new_mesh(inputpath)
+            tmp_obj = outputpath.replace(".glb", ".obj")
+            ms.save_current_mesh(tmp_obj, save_textures=False)
+            mesh = trimesh.load(tmp_obj, force="mesh")
+            if getattr(mesh, "faces", None) is not None and mesh.faces.shape[0] > limit:
+                try:
+                    mesh = mesh.simplify_quadric_decimation(face_count=limit)
+                except Exception:
+                    ms_dec = pymeshlab.MeshSet()
+                    ms_dec.load_new_mesh(tmp_obj)
+                    ms_dec.meshing_decimation_quadric_edge_collapse(targetfacenum=limit)
+                    ms_dec.save_current_mesh(outputpath, save_textures=False)
+                    return
+            mesh.export(outputpath)
+
+        _smu_mod.mesh_simplify_trimesh = _safe_mesh_simplify_trimesh
+        _smu_mod.remesh_mesh = _safe_mesh_simplify_trimesh
+        _tgp_mod.remesh_mesh = _safe_mesh_simplify_trimesh
     except Exception as _pe:
         print(f"[hunyuan3d] Paint pipeline unavailable (shape-only mode): {_pe}")
     print("[hunyuan3d] Shape pipeline imported OK")
@@ -123,6 +164,7 @@ _rembg = None
 _status = "launching"
 _load_error = None
 _gpu_lock = threading.Lock()
+_active_remesh_target = 40000
 
 
 def _vram():
@@ -214,6 +256,9 @@ class GenRequest(BaseModel):
     pbr: bool = True
     max_num_view: int = 6
     texture_resolution: int = 512
+    texture_size: int = 2048
+    remesh: bool = True
+    decimation_target: int = 40000
     remove_bg: bool = True
 
 
@@ -222,6 +267,9 @@ class TextureRequest(BaseModel):
     image_base64: Optional[str] = None
     max_num_view: int = 6
     texture_resolution: int = 512
+    texture_size: int = 2048
+    remesh: bool = True
+    decimation_target: int = 40000
     seed: int = 42
 
 
@@ -240,8 +288,12 @@ def health():
     return r
 
 
-def _build_paint_config(max_num_view: int, resolution: int):
-    conf = _PaintConfig(int(max_num_view), int(resolution))
+def _build_paint_config(max_num_view: int, resolution: int, texture_size: int = 2048):
+    views = max(6, min(12, int(max_num_view or 6)))
+    res = max(256, min(1024, int(resolution or 512)))
+    conf = _PaintConfig(views, res)
+    # save_mesh(downsample=True) halves texture_size when writing out
+    conf.texture_size = min(4096, max(1024, int(texture_size or 2048) * 2))
     realesrgan_ckpt = os.path.join(_REPO, "hy3dpaint", "ckpt", "RealESRGAN_x4plus.pth")
     mv_cfg = os.path.join(_REPO, "hy3dpaint", "cfgs", "hunyuan-paint-pbr.yaml")
     custom_pipe = os.path.join(_REPO, "hy3dpaint", "hunyuanpaintpbr")
@@ -282,7 +334,7 @@ async def generate(req: GenRequest):
             except Exception as exc:
                 print(f"[hunyuan3d] rembg warning: {exc}")
 
-        with _gpu_lock, tempfile.TemporaryDirectory() as tmpdir:
+        with _gpu_lock, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
             ref_path = os.path.join(tmpdir, "ref.png")
             shape_path = os.path.join(tmpdir, "shape.glb")
             tex_obj_path = os.path.join(tmpdir, "textured.obj")
@@ -322,13 +374,17 @@ async def generate(req: GenRequest):
                 if _PaintPipeline is None or _PaintConfig is None:
                     note = "PBR paint pipeline unavailable (missing custom_rasterizer/DifferentiableRenderer); returning untextured mesh"
                 else:
+                    global _active_remesh_target
+                    paint_pipe = None
                     try:
-                        conf = _build_paint_config(req.max_num_view, req.texture_resolution)
+                        _active_remesh_target = max(1000, int(req.decimation_target or 40000))
+                        conf = _build_paint_config(req.max_num_view, req.texture_resolution, req.texture_size)
                         paint_pipe = _PaintPipeline(conf)
                         out_path = paint_pipe(
                             mesh_path=shape_path,
                             image_path=ref_path,
                             output_mesh_path=tex_obj_path,
+                            use_remesh=bool(req.remesh),
                             save_glb=True,
                         )
                         if not os.path.exists(tex_glb_path) and os.path.exists(tex_obj_path):
@@ -339,11 +395,12 @@ async def generate(req: GenRequest):
                         elif out_path and out_path.endswith(".glb") and os.path.exists(out_path):
                             final_path = out_path
                             textured_ok = True
-                        del paint_pipe
-                        _free_cuda()
                     except Exception as exc:
                         note = f"PBR paint stage failed ({exc}); returning shape mesh"
-                        print(f"[hunyuan3d] {note}")
+                        print(f"[hunyuan3d] {note}\n{traceback.format_exc()}")
+                    finally:
+                        _active_remesh_target = 40000
+                        del paint_pipe
                         _free_cuda()
 
             with open(final_path, "rb") as f:
@@ -372,7 +429,7 @@ async def texture_mesh(req: TextureRequest):
         return {"success": False, "error": "Hunyuan3D Paint pipeline is unavailable (custom_rasterizer not installed)"}
     try:
         from PIL import Image
-        with _gpu_lock, tempfile.TemporaryDirectory() as tmpdir:
+        with _gpu_lock, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
             mesh_raw = req.mesh_base64.split(",", 1)[1] if "," in req.mesh_base64 else req.mesh_base64
             mesh_path = os.path.join(tmpdir, "input.glb")
             with open(mesh_path, "wb") as f:
@@ -381,7 +438,13 @@ async def texture_mesh(req: TextureRequest):
             ref_path = os.path.join(tmpdir, "ref.png")
             if req.image_base64:
                 img_raw = req.image_base64.split(",", 1)[1] if "," in req.image_base64 else req.image_base64
-                Image.open(io.BytesIO(base64.b64decode(img_raw))).convert("RGBA").save(ref_path)
+                ref_img = Image.open(io.BytesIO(base64.b64decode(img_raw))).convert("RGBA")
+                if not _has_meaningful_alpha(ref_img) and _rembg is not None:
+                    try:
+                        ref_img = _rembg(ref_img.convert("RGB")).convert("RGBA")
+                    except Exception as exc:
+                        print(f"[hunyuan3d] /texture rembg warning: {exc}")
+                ref_img.save(ref_path)
             else:
                 Image.new("RGBA", (512, 512), (200, 200, 200, 255)).save(ref_path)
 
@@ -390,26 +453,31 @@ async def texture_mesh(req: TextureRequest):
 
             tex_obj_path = os.path.join(tmpdir, "textured.obj")
             tex_glb_path = tex_obj_path.replace(".obj", ".glb")
-            conf = _build_paint_config(req.max_num_view, req.texture_resolution)
-            paint_pipe = _PaintPipeline(conf)
-            out_path = paint_pipe(
-                mesh_path=mesh_path,
-                image_path=ref_path,
-                output_mesh_path=tex_obj_path,
-                save_glb=True,
-            )
-            if not os.path.exists(tex_glb_path) and os.path.exists(tex_obj_path):
-                _obj_to_glb_with_pbr(tex_obj_path, tex_glb_path)
-            if os.path.exists(tex_glb_path):
-                final_path = tex_glb_path
-            elif out_path and out_path.endswith(".glb") and os.path.exists(out_path):
-                final_path = out_path
-            else:
+            global _active_remesh_target
+            paint_pipe = None
+            try:
+                _active_remesh_target = max(1000, int(req.decimation_target or 40000))
+                conf = _build_paint_config(req.max_num_view, req.texture_resolution, req.texture_size)
+                paint_pipe = _PaintPipeline(conf)
+                out_path = paint_pipe(
+                    mesh_path=mesh_path,
+                    image_path=ref_path,
+                    output_mesh_path=tex_obj_path,
+                    use_remesh=bool(req.remesh),
+                    save_glb=True,
+                )
+                if not os.path.exists(tex_glb_path) and os.path.exists(tex_obj_path):
+                    _obj_to_glb_with_pbr(tex_obj_path, tex_glb_path)
+                if os.path.exists(tex_glb_path):
+                    final_path = tex_glb_path
+                elif out_path and out_path.endswith(".glb") and os.path.exists(out_path):
+                    final_path = out_path
+                else:
+                    return {"success": False, "error": "PBR paint pipeline did not produce a GLB output"}
+            finally:
+                _active_remesh_target = 40000
                 del paint_pipe
                 _free_cuda()
-                return {"success": False, "error": "PBR paint pipeline did not produce a GLB output"}
-            del paint_pipe
-            _free_cuda()
 
             with open(final_path, "rb") as f:
                 data = f.read()

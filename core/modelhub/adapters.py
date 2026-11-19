@@ -194,6 +194,9 @@ def call_suite_3d(endpoint: dict, req: InvokeRequest) -> RawResult:
             model=model_id,
             max_num_view=_num(p.get("max_num_view"), 6, int),
             texture_resolution=_num(p.get("texture_resolution"), 512, int),
+            texture_size=_num(p.get("texture_size"), 2048, int),
+            remesh=p["remesh"] if "remesh" in p and p["remesh"] is not None else True,
+            decimation_target=_num(p.get("decimation_target"), 40000, int),
             seed=_num(p.get("seed"), None, int),
         )
         req.info(f"Running local 3D PBR texture worker '{model_id}'…")
@@ -229,6 +232,8 @@ def call_suite_3d(endpoint: dict, req: InvokeRequest) -> RawResult:
         req.info(f"Starting local 3D worker '{model_id}' (first run loads the model and can take minutes)…")
         resp = _run_coro(three_d_routes.generate_3d_asset(body))
 
+    if getattr(resp, "note", None):
+        req.info(f"Note: {resp.note}")
     if not resp.success or not resp.asset:
         raise EndpointError(resp.error or "3D generation failed")
     path = Path(resp.asset.path)

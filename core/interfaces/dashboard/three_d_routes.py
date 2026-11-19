@@ -62,6 +62,9 @@ class ThreeDTextureRequest(BaseModel):
     model: str = "hunyuan3d"
     max_num_view: int = 6
     texture_resolution: int = 512
+    texture_size: int = 2048
+    remesh: bool = True
+    decimation_target: int = 40000
     seed: Optional[int] = None
 
 class ThreeDAssetResponse(BaseModel):
@@ -77,6 +80,8 @@ class ThreeDAssetResponse(BaseModel):
 class ThreeDGenerationResponse(BaseModel):
     success: bool
     asset: Optional[ThreeDAssetResponse] = None
+    textured: Optional[bool] = None
+    note: Optional[str] = None
     error: Optional[str] = None
 
 # Worker Management
@@ -335,7 +340,12 @@ async def generate_3d_asset(req: ThreeDGenerationRequest):
             size_bytes=path.stat().st_size,
             created_at=now.isoformat(),
         )
-        return ThreeDGenerationResponse(success=True, asset=asset)
+        return ThreeDGenerationResponse(
+            success=True,
+            asset=asset,
+            textured=result_data.get("textured"),
+            note=result_data.get("note") or None,
+        )
 
     except Exception as e:
         logger.error(f"[{trace_id}] 3D generation failed: {str(e)}")
@@ -367,6 +377,9 @@ async def texture_3d_asset(req: ThreeDTextureRequest):
             "image_base64": (req.input_image.split(",", 1)[1] if req.input_image and req.input_image.startswith("data:") else req.input_image),
             "max_num_view": req.max_num_view,
             "texture_resolution": req.texture_resolution,
+            "texture_size": req.texture_size,
+            "remesh": req.remesh,
+            "decimation_target": req.decimation_target,
             "seed": req.seed if req.seed is not None else 42,
         }
         async with httpx.AsyncClient(timeout=900.0) as client:
@@ -392,7 +405,12 @@ async def texture_3d_asset(req: ThreeDTextureRequest):
             size_bytes=path.stat().st_size,
             created_at=now.isoformat(),
         )
-        return ThreeDGenerationResponse(success=True, asset=asset)
+        return ThreeDGenerationResponse(
+            success=True,
+            asset=asset,
+            textured=result_data.get("textured"),
+            note=result_data.get("note") or None,
+        )
     except Exception as e:
         logger.error(f"[{trace_id}] 3D texture failed: {e}")
         return ThreeDGenerationResponse(success=False, error=str(e))
@@ -879,8 +897,34 @@ def _patch_custom_rasterizer_msvc(cr_dir: Path) -> bool:
                 ("data_ptr<long>()", "data_ptr<int64_t>()"),
             ),
         ),
-        (kdir / "rasterizer.cpp", (("data_ptr<long>()", "data_ptr<int64_t>()"),)),
-        (kdir / "rasterizer_gpu.cu", (("data_ptr<long>()", "data_ptr<int64_t>()"),)),
+        (
+            kdir / "rasterizer.cpp",
+            (
+                ("data_ptr<long>()", "data_ptr<int64_t>()"),
+                (
+                    "auto z_min = torch::ones({height, width}, INT64_options) * (long)maxint;",
+                    "auto z_min = torch::full({height, width}, static_cast<int64_t>(maxint), INT64_options);",
+                ),
+                ("INT64 f = zbuffer[pix] % MAXINT;", "long long f = static_cast<long long>(zbuffer[pix] % MAXINT);"),
+                ("if (f >= 0) {", "if (f >= 0 && f < num_faces) {"),
+            ),
+        ),
+        (
+            kdir / "rasterizer_gpu.cu",
+            (
+                ("data_ptr<long>()", "data_ptr<int64_t>()"),
+                (
+                    "auto z_min = torch::ones({height, width}, INT64_options) * (long)maxint;",
+                    "auto z_min = torch::full({height, width}, static_cast<int64_t>(maxint), INT64_options);",
+                ),
+                ("INT64 f = zbuffer[pix] % MAXINT;", "long long f = static_cast<long long>(zbuffer[pix] % MAXINT);"),
+                ("if (f >= 0) {", "if (f >= 0 && f < num_faces) {"),
+                (
+                    "barycentricFromImgcoordGPU<<<(width * height + 255)/256, 256>>>(",
+                    "barycentricFromImgcoordGPU<<<(width * height + 255)/256, 256, 0, at::cuda::getCurrentCUDAStream()>>>(",
+                ),
+            ),
+        ),
     )
     return _apply_source_patches(patches)
 
@@ -1090,7 +1134,7 @@ async def install_3d_model(model: str):
                     "opencv-python-headless", "imageio", "scikit-image",
                     "rembg", "onnxruntime-gpu",
                     "realesrgan==0.3.0", "basicsr==1.4.2",
-                    "trimesh>=4.4.7", "pymeshlab", "pygltflib", "xatlas",
+                    "trimesh>=4.4.7", "fast-simplification", "pymeshlab", "pygltflib", "xatlas",
                     "omegaconf==2.3.0", "pyyaml", "configargparse",
                     "tqdm", "psutil", "timm", "torchdiffeq", "torchmetrics", "pydantic",
                 ]
@@ -1113,6 +1157,11 @@ async def install_3d_model(model: str):
                     yield _sse("PyTorch CUDA version check relaxed for cross-version build.")
 
                 cr_dir = repo_dir / "hy3dpaint" / "custom_rasterizer"
+                if _apply_source_patches(((
+                    repo_dir / "hy3dpaint" / "textureGenPipeline.py",
+                    (('for i in range(len(enhance_images)):', 'for i in range(len(enhance_images["albedo"])):'),),
+                ),)):
+                    yield _sse("Patched Hunyuan3D textureGenPipeline multi-view resize loop.")
                 if cr_dir.exists():
                     if _patch_custom_rasterizer_msvc(cr_dir):
                         yield _sse("Patched custom_rasterizer C++/CUDA sources for MSVC Win64 compatibility.")

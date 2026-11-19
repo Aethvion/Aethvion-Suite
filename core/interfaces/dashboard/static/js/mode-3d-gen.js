@@ -118,6 +118,35 @@ import { ThreeDViewer } from './3d-viewer.js';
                     this.state.viewer.resetCamera();
                 });
             }
+
+            // Model-specific settings visibility & enablement
+            ['tg-model-select', 'tg-textured', 'tg-hy-remesh'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.addEventListener('change', () => this.syncModelSettings());
+            });
+            this.syncModelSettings();
+        },
+
+        syncModelSettings() {
+            const model = document.getElementById('tg-model-select')?.value;
+            const hyGroup = document.getElementById('tg-hunyuan-settings');
+            const paintFields = document.getElementById('tg-hy-paint-fields');
+            const textured = Boolean(document.getElementById('tg-textured')?.checked);
+            const remesh = Boolean(document.getElementById('tg-hy-remesh')?.checked);
+            const facesInput = document.getElementById('tg-hy-faces');
+
+            if (hyGroup) {
+                hyGroup.style.display = model === 'hunyuan3d' ? 'flex' : 'none';
+            }
+            if (paintFields) {
+                paintFields.style.opacity = textured ? '1' : '0.45';
+                paintFields.querySelectorAll('input, select').forEach(ctrl => {
+                    ctrl.disabled = !textured;
+                });
+            }
+            if (facesInput) {
+                facesInput.disabled = !textured || !remesh;
+            }
         },
 
         applyShadingMode(mode) {
@@ -257,23 +286,40 @@ import { ThreeDViewer } from './3d-viewer.js';
             this.updateGenUI(true);
 
             try {
+                const body = {
+                    action: this.state.currentMode,
+                    prompt: prompt,
+                    input_image: this.state.uploadedImage,
+                    model: model,
+                    quality: quality,
+                    textured: textured,
+                    pbr: pbr,
+                    seed: seed ? parseInt(seed, 10) : null
+                };
+                if (model === 'hunyuan3d') {
+                    const steps = parseInt(document.getElementById('tg-hy-steps')?.value || '50', 10);
+                    const views = parseInt(document.getElementById('tg-hy-views')?.value || '6', 10);
+                    const viewRes = parseInt(document.getElementById('tg-hy-view-res')?.value || '512', 10);
+                    const texSize = parseInt(document.getElementById('tg-hy-tex-size')?.value || '2048', 10);
+                    const remesh = Boolean(document.getElementById('tg-hy-remesh')?.checked);
+                    const faces = parseInt(document.getElementById('tg-hy-faces')?.value || '40000', 10);
+                    body.steps = Number.isFinite(steps) ? steps : 50;
+                    body.max_num_view = Number.isFinite(views) ? views : 6;
+                    body.texture_resolution = Number.isFinite(viewRes) ? viewRes : 512;
+                    body.texture_size = Number.isFinite(texSize) ? texSize : 2048;
+                    body.remesh = remesh;
+                    body.decimation_target = Number.isFinite(faces) ? faces : 40000;
+                }
+
                 const response = await fetch('/api/3d/generate', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        action: this.state.currentMode,
-                        prompt: prompt,
-                        input_image: this.state.uploadedImage,
-                        model: model,
-                        quality: quality,
-                        textured: textured,
-                        pbr: pbr,
-                        seed: seed ? parseInt(seed) : null
-                    })
+                    body: JSON.stringify(body)
                 });
 
                 if (response.status === 503) {
-                    const modelLabel = model === 'triposr' ? 'TripoSR' : 'Trellis 2';
+                    const labelMap = { triposr: 'TripoSR', hunyuan3d: 'Hunyuan3D 2.1' };
+                    const modelLabel = labelMap[model] || 'TRELLIS.2';
                     window.showToast(`${modelLabel} is launching...`, 'info');
                     return;
                 }
@@ -282,6 +328,9 @@ import { ThreeDViewer } from './3d-viewer.js';
                 if (!data.success) throw new Error(data.error || 'Generation failed');
                 
                 window.showToast('Mesh generated successfully!', 'success');
+                if (data.note) {
+                    window.showToast(data.note, 'warn');
+                }
                 this.showResult(data.asset);
             } catch (e) {
                 console.error('[Mode3DGen] Generation error:', e);
