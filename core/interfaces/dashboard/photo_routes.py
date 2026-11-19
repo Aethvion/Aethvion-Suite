@@ -8,6 +8,8 @@ import asyncio
 import base64
 import io
 import os
+import shutil
+import urllib.parse
 import uuid
 import json
 import time
@@ -40,16 +42,40 @@ _COMFYUI_URL  = os.environ.get("COMFYUI_URL",  "http://127.0.0.1:8188")   # Comf
 _DOWNLOAD_TASKS: Dict[str, Dict[str, Any]] = {}
 
 
+def _is_diffusers_dir(p: Path) -> bool:
+    """Return True if *p* is a complete local Diffusers pipeline directory."""
+    if not p.is_dir():
+        return False
+    if not (p / "model_index.json").is_file():
+        return False
+    if not ((p / "transformer").is_dir() or (p / "unet").is_dir()):
+        return False
+    return not any(p.rglob("*.part"))
+
+
+def _path_size_bytes(p: Path) -> int:
+    """Return byte size of a checkpoint file or recursive byte size of a model directory."""
+    if p.is_file():
+        return p.stat().st_size
+    if p.is_dir():
+        return sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
+    return 0
+
+
+def _is_checkpoint_or_diffusers(p: Path) -> bool:
+    return (p.is_file() and p.suffix.lower() in {".safetensors", ".ckpt", ".pt", ".bin"}) or _is_diffusers_dir(p)
+
+
 def _resolve_local_checkpoint(model_id: str) -> Optional[Path]:
-    """Find local .safetensors file matching model_id if available on disk."""
+    """Find local .safetensors file or Diffusers directory matching model_id on disk."""
     if not model_id:
         return None
 
-    # 1. Direct local:filename prefix
+    # 1. Direct local:name prefix
     if model_id.startswith("local:"):
         fname = model_id[6:]
         cand = LOCAL_MODELS_IMAGE / fname
-        if cand.exists():
+        if _is_checkpoint_or_diffusers(cand) or cand.exists():
             return cand
 
     # 2. Suggested model ID mapping
@@ -58,26 +84,29 @@ def _resolve_local_checkpoint(model_id: str) -> Optional[Path]:
         "sdxl-base": "sd_xl_base_1.0.safetensors",
         "sdxl-lightning": "sdxl_lightning_4step.safetensors",
         "flux-schnell": "flux1-schnell-fp8.safetensors",
+        "flux-kontext-dev-fp8": "flux-kontext-dev-fp8",
         "dreamshaper-xl": "dreamshaperXL_lightning.safetensors",
     }
     target_fn = id_map.get(model_id)
     if target_fn:
         cand = LOCAL_MODELS_IMAGE / target_fn
-        if cand.exists():
+        if _is_checkpoint_or_diffusers(cand):
             return cand
 
-    # 3. Direct filename match
+    # 3. Direct file or directory match
     cand = LOCAL_MODELS_IMAGE / model_id
-    if cand.exists() and cand.is_file():
+    if _is_checkpoint_or_diffusers(cand):
         return cand
     cand_safe = LOCAL_MODELS_IMAGE / f"{model_id}.safetensors"
-    if cand_safe.exists():
+    if cand_safe.is_file():
         return cand_safe
 
-    # 4. Fuzzy match in local directory
-    for f in LOCAL_MODELS_IMAGE.glob("*.safetensors"):
+    # 4. Fuzzy match across checkpoints and Diffusers folders
+    clean_id = model_id.lower().replace("-", "").replace("_", "")
+    for f in LOCAL_MODELS_IMAGE.iterdir():
+        if not _is_checkpoint_or_diffusers(f):
+            continue
         clean_name = f.stem.lower().replace("-", "").replace("_", "")
-        clean_id = model_id.lower().replace("-", "").replace("_", "")
         if clean_id in clean_name or clean_name in clean_id:
             return f
 
@@ -308,8 +337,11 @@ async def get_photo_status():
     vram_gb = native_status.get("vram_total_gb") or 24.0
     cuda_avail = native_status.get("cuda_available", True)
 
-    # 5. Local files in localmodels/image
-    local_files = [f.name for f in LOCAL_MODELS_IMAGE.glob("*") if f.suffix.lower() in [".safetensors", ".ckpt", ".pt", ".bin"]]
+    # 5. Local files & Diffusers directories in localmodels/image
+    local_files = [
+        f.name for f in LOCAL_MODELS_IMAGE.iterdir()
+        if (f.is_file() and f.suffix.lower() in [".safetensors", ".ckpt", ".pt", ".bin"]) or _is_diffusers_dir(f)
+    ]
 
     # 6. Cloud providers
     has_google = bool(os.environ.get("GOOGLE_AI_API_KEY") or os.environ.get("GEMINI_API_KEY"))
@@ -357,10 +389,12 @@ async def get_available_models():
     installed_filenames = set()
     for m in suggested:
         fn = m.get("filename")
-        if fn and (LOCAL_MODELS_IMAGE / fn).exists():
-            p = LOCAL_MODELS_IMAGE / fn
+        p = (LOCAL_MODELS_IMAGE / fn) if fn else None
+        is_diffusers = m.get("format") == "diffusers"
+        is_installed = bool(p and (_is_diffusers_dir(p) if is_diffusers else p.is_file()))
+        if is_installed and p is not None:
             m["installed"] = True
-            m["size_bytes"] = p.stat().st_size
+            m["size_bytes"] = _path_size_bytes(p)
             m["file_path"] = str(p)
             installed_filenames.add(fn.lower())
         else:
@@ -368,22 +402,26 @@ async def get_available_models():
 
     custom_models = []
     for f in LOCAL_MODELS_IMAGE.glob("*"):
-        if f.is_file() and f.suffix.lower() in [".safetensors", ".ckpt", ".pt", ".bin"]:
-            if f.name.lower() not in installed_filenames:
-                size_mb = f.stat().st_size / (1024 * 1024)
-                size_gb = size_mb / 1024
-                custom_models.append({
-                    "id": f"local:{f.name}",
-                    "name": f.stem.replace("_", " ").title(),
-                    "provider": "Custom Local",
-                    "filename": f.name,
-                    "size_label": f"{size_gb:.1f} GB" if size_gb >= 1 else f"{size_mb:.0f} MB",
-                    "size_gb": round(size_gb, 2),
-                    "vram_gb": 8.0 if "xl" in f.name.lower() else 4.0,
-                    "ram_gb": 16.0 if "xl" in f.name.lower() else 8.0,
-                    "installed": True,
-                    "file_path": str(f)
-                })
+        if f.name.lower() in installed_filenames:
+            continue
+        is_file_ckpt = f.is_file() and f.suffix.lower() in [".safetensors", ".ckpt", ".pt", ".bin"]
+        is_dir_pipe = _is_diffusers_dir(f)
+        if is_file_ckpt or is_dir_pipe:
+            size_mb = _path_size_bytes(f) / (1024 * 1024)
+            size_gb = size_mb / 1024
+            custom_models.append({
+                "id": f"local:{f.name}",
+                "name": f.stem.replace("_", " ").title() if is_file_ckpt else f.name,
+                "provider": "Custom Local",
+                "filename": f.name,
+                "format": "diffusers" if is_dir_pipe else "single_file",
+                "size_label": f"{size_gb:.1f} GB" if size_gb >= 1 else f"{size_mb:.0f} MB",
+                "size_gb": round(size_gb, 2),
+                "vram_gb": 16.0 if is_dir_pipe else (8.0 if "xl" in f.name.lower() else 4.0),
+                "ram_gb": 24.0 if is_dir_pipe else (16.0 if "xl" in f.name.lower() else 8.0),
+                "installed": True,
+                "file_path": str(f)
+            })
 
     sd_models = await _get_sd_webui_models()
 
@@ -414,13 +452,17 @@ async def generate_image(req: ImageGenerationRequest):
     logger.info(f"[{trace_id}] Image generation request: {req.model} - '{req.prompt[:50]}'...")
 
     try:
-        width, height = 1024, 1024
-        if req.size and "x" in req.size:
+        size_is_auto = bool(req.size and str(req.size).strip().lower() == "auto")
+        req_w: Optional[int] = None if size_is_auto else 1024
+        req_h: Optional[int] = None if size_is_auto else 1024
+        if not size_is_auto and req.size and "x" in req.size:
             try:
                 w, h = req.size.split("x", 1)
-                width, height = int(w), int(h)
+                req_w, req_h = int(w), int(h)
             except ValueError:
                 pass
+        width = req_w or 1024
+        height = req_h or 1024
 
         # 1. Native Local Diffusers Engine (Standalone GPU execution)
         local_ckpt = _resolve_local_checkpoint(req.model)
@@ -448,8 +490,8 @@ async def generate_image(req: ImageGenerationRequest):
                 checkpoint_path=local_ckpt,
                 prompt=req.prompt,
                 negative_prompt=req.negative_prompt,
-                width=width,
-                height=height,
+                width=req_w,
+                height=req_h,
                 steps=req.steps or 25,
                 cfg_scale=req.cfg_scale or 7.0,
                 seed=req.seed,
@@ -461,7 +503,15 @@ async def generate_image(req: ImageGenerationRequest):
 
             workspace = get_workspace_manager()
             saved_images = []
+            out_w = req_w or (input_pil.width if input_pil else 1024)
+            out_h = req_h or (input_pil.height if input_pil else 1024)
             for idx, img_bytes in enumerate(raw_images):
+                if idx == 0 and (req_w is None or req_h is None):
+                    try:
+                        with Image.open(io.BytesIO(img_bytes)) as out_im:
+                            out_w, out_h = out_im.size
+                    except Exception:
+                        pass
                 safe_model = req.model.replace(":", "-").replace("/", "-")
                 filename = f"{safe_model}-{trace_id}-{idx}.png"
                 save_path = workspace.save_output(domain="images", filename=filename, content=img_bytes, trace_id=trace_id)
@@ -477,7 +527,7 @@ async def generate_image(req: ImageGenerationRequest):
                     "prompt": req.prompt,
                     "negative_prompt": req.negative_prompt or "",
                     "model": f"Native GPU: {local_ckpt.name}",
-                    "size": f"{width}x{height}",
+                    "size": f"{out_w}x{out_h}",
                     "seed": req.seed,
                     "steps": req.steps or 25,
                     "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -489,8 +539,8 @@ async def generate_image(req: ImageGenerationRequest):
                 model=local_ckpt.name,
                 prompt=req.prompt,
                 trace_id=trace_id,
-                width=width,
-                height=height,
+                width=out_w,
+                height=out_h,
                 count=len(saved_images),
                 source=req.source,
             )
@@ -756,30 +806,172 @@ async def _download_worker(task_id: str, url: str, target_file: Path, total_size
         _DOWNLOAD_TASKS[task_id].update({"status": "error", "error": str(e)})
 
 
-@router.post("/download")
-async def start_model_download(req: ModelDownloadRequest, background_tasks: BackgroundTasks):
-    """Initiates download of an image model checkpoint to localmodels/image."""
-    task_id = f"dl-{uuid.uuid4().hex[:8]}"
-    
-    filename = req.filename or f"{req.model_id}.safetensors"
-    target_file = LOCAL_MODELS_IMAGE / filename
+async def _download_diffusers_repo_worker(task_id: str, hf_repo: str, target_dir: Path):
+    """Download a multi-file Hugging Face Diffusers repository cleanly with resume support."""
+    try:
+        import httpx
+        from huggingface_hub import HfApi
 
-    url = req.download_url
-    if not url and req.hf_repo and req.hf_filename:
-        url = f"https://huggingface.co/{req.hf_repo}/resolve/main/{req.hf_filename}"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        _DOWNLOAD_TASKS[task_id].update({
+            "status": "downloading",
+            "progress": 0,
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "start_time": time.time(),
+            "speed_mbps": 0.0,
+            "current_file": "Listing repository files…",
+        })
 
-    if not url:
-        if SUGGESTED_IMAGE_MODELS.exists():
+        def _list_repo_files():
+            info = HfApi().model_info(hf_repo, files_metadata=True)
+            kept = []
+            for sib in info.siblings or []:
+                rf = sib.rfilename
+                if (
+                    not rf
+                    or rf.startswith("ExamplesLoRas/")
+                    or rf == ".gitattributes"
+                    or rf.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
+                ):
+                    continue
+                kept.append((rf, int(sib.size or 0)))
+            # Keep model_index.json for last so partial downloads aren't treated as complete
+            kept.sort(key=lambda item: (1 if item[0] == "model_index.json" else 0, item[0]))
+            return kept
+
+        files = await asyncio.to_thread(_list_repo_files)
+        if not files:
+            raise RuntimeError(f"Repository '{hf_repo}' returned no downloadable files.")
+
+        total = sum(sz for _, sz in files)
+        _DOWNLOAD_TASKS[task_id]["total_bytes"] = total
+        completed_bytes = 0
+        start_t = time.time()
+        last_update_t = start_t
+        headers = {"User-Agent": "AethvionSuite/1.0"}
+
+        async with httpx.AsyncClient(timeout=3600.0, follow_redirects=True) as client:
+            for rel_path, expected_size in files:
+                if _DOWNLOAD_TASKS[task_id].get("cancel_requested"):
+                    raise asyncio.CancelledError("Download cancelled by user")
+
+                dest = (target_dir / rel_path).resolve()
+                if target_dir.resolve() not in dest.parents:
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+
+                if dest.is_file() and expected_size > 0 and dest.stat().st_size == expected_size:
+                    completed_bytes += expected_size
+                    pct = round((completed_bytes / total) * 100, 1) if total > 0 else 0
+                    _DOWNLOAD_TASKS[task_id].update({
+                        "progress": pct,
+                        "downloaded_bytes": completed_bytes,
+                        "current_file": rel_path,
+                    })
+                    continue
+
+                part_file = dest.with_name(dest.name + ".part")
+                file_url = f"https://huggingface.co/{hf_repo}/resolve/main/{urllib.parse.quote(rel_path, safe='/')}"
+                file_done = 0
+                _DOWNLOAD_TASKS[task_id]["current_file"] = rel_path
+
+                async with client.stream("GET", file_url, headers=headers) as resp:
+                    if resp.status_code >= 400:
+                        raise RuntimeError(f"HTTP {resp.status_code} downloading {rel_path}: {resp.reason_phrase}")
+                    with open(part_file, "wb") as f:
+                        async for chunk in resp.aiter_bytes(chunk_size=1024 * 1024):
+                            if _DOWNLOAD_TASKS[task_id].get("cancel_requested"):
+                                raise asyncio.CancelledError("Download cancelled by user")
+                            f.write(chunk)
+                            file_done += len(chunk)
+                            now = time.time()
+                            if now - last_update_t >= 0.4:
+                                agg = completed_bytes + file_done
+                                elapsed = max(now - start_t, 0.001)
+                                speed = (agg / (1024 * 1024)) / elapsed
+                                pct = round((agg / total) * 100, 1) if total > 0 else 0
+                                _DOWNLOAD_TASKS[task_id].update({
+                                    "progress": pct,
+                                    "downloaded_bytes": agg,
+                                    "speed_mbps": round(speed, 2),
+                                    "current_file": rel_path,
+                                })
+                                last_update_t = now
+
+                if dest.exists():
+                    dest.unlink()
+                part_file.replace(dest)
+                completed_bytes += expected_size or file_done
+
+        (target_dir / ".download_complete").write_text(
+            f"Downloaded {datetime.now().isoformat()}", encoding="utf-8"
+        )
+        _DOWNLOAD_TASKS[task_id].update({
+            "status": "completed",
+            "progress": 100,
+            "downloaded_bytes": completed_bytes,
+            "file_path": str(target_dir),
+            "current_file": "",
+        })
+    except asyncio.CancelledError:
+        for pf in target_dir.rglob("*.part"):
             try:
-                raw = json.loads(SUGGESTED_IMAGE_MODELS.read_text(encoding="utf-8"))
-                for m in raw.get("image_models", []):
-                    if m.get("id") == req.model_id:
-                        filename = m.get("filename", filename)
-                        target_file = LOCAL_MODELS_IMAGE / filename
-                        url = f"https://huggingface.co/{m.get('hf_repo')}/resolve/main/{m.get('hf_filename')}"
-                        break
+                pf.unlink()
             except Exception:
                 pass
+        _DOWNLOAD_TASKS[task_id].update({"status": "cancelled", "error": "Cancelled by user"})
+    except Exception as e:
+        for pf in target_dir.rglob("*.part"):
+            try:
+                pf.unlink()
+            except Exception:
+                pass
+        _DOWNLOAD_TASKS[task_id].update({"status": "error", "error": str(e)})
+
+
+@router.post("/download")
+async def start_model_download(req: ModelDownloadRequest, background_tasks: BackgroundTasks):
+    """Initiates download of an image model checkpoint or Diffusers repo to localmodels/image."""
+    task_id = f"dl-{uuid.uuid4().hex[:8]}"
+
+    filename = req.filename or f"{req.model_id}.safetensors"
+    catalog_entry: Dict[str, Any] = {}
+    if SUGGESTED_IMAGE_MODELS.exists():
+        try:
+            raw = json.loads(SUGGESTED_IMAGE_MODELS.read_text(encoding="utf-8"))
+            for m in raw.get("image_models", []):
+                if m.get("id") == req.model_id:
+                    catalog_entry = m
+                    filename = m.get("filename", filename)
+                    break
+        except Exception:
+            pass
+
+    target_file = LOCAL_MODELS_IMAGE / filename
+    is_diffusers = catalog_entry.get("format") == "diffusers"
+    hf_repo = req.hf_repo or catalog_entry.get("hf_repo") or ""
+    hf_filename = req.hf_filename if req.hf_filename is not None else catalog_entry.get("hf_filename", "")
+
+    if is_diffusers or (hf_repo and not hf_filename and not req.download_url):
+        if not hf_repo:
+            raise HTTPException(status_code=400, detail="No Hugging Face repository specified for Diffusers model.")
+        _DOWNLOAD_TASKS[task_id] = {
+            "task_id": task_id,
+            "model_id": req.model_id,
+            "filename": filename,
+            "url": f"https://huggingface.co/{hf_repo}",
+            "status": "starting",
+            "progress": 0,
+            "speed_mbps": 0.0,
+            "current_file": "",
+        }
+        background_tasks.add_task(_download_diffusers_repo_worker, task_id, hf_repo, target_file)
+        return {"task_id": task_id, "status": "started", "filename": filename}
+
+    url = req.download_url
+    if not url and hf_repo and hf_filename:
+        url = f"https://huggingface.co/{hf_repo}/resolve/main/{hf_filename}"
 
     if not url:
         raise HTTPException(status_code=400, detail="No download URL or Hugging Face repository specified.")
@@ -817,10 +1009,12 @@ async def cancel_model_download(task_id: str):
 
 @router.delete("/models/{filename}")
 async def delete_local_model(filename: str):
-    """Delete a downloaded checkpoint file from localmodels/image."""
-    target = LOCAL_MODELS_IMAGE / filename
+    """Delete a downloaded checkpoint file or Diffusers directory from localmodels/image."""
+    target = (LOCAL_MODELS_IMAGE / filename).resolve()
+    if target.parent != LOCAL_MODELS_IMAGE.resolve():
+        raise HTTPException(status_code=400, detail="Invalid model path.")
     if not target.exists():
-        raise HTTPException(status_code=404, detail=f"Model file '{filename}' not found.")
+        raise HTTPException(status_code=404, detail=f"Model '{filename}' not found.")
     try:
         # Also unload from memory if active
         try:
@@ -830,10 +1024,13 @@ async def delete_local_model(filename: str):
         except Exception:
             pass
 
-        target.unlink()
+        if target.is_dir():
+            shutil.rmtree(target)
+        else:
+            target.unlink()
         return {"success": True, "message": f"Deleted {filename}"}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to delete file: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to delete model: {e}")
 
 
 @router.get("/history")

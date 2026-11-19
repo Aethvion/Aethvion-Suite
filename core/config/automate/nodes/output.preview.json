@@ -1,0 +1,56 @@
+{
+  "type": "output.preview",
+  "label": "Media Preview",
+  "category": "Outputs",
+  "icon": "fa-eye",
+  "color": "#38bdf8",
+  "description": "Unified inline preview for images and 3D GLB/GLTF models directly inside the node canvas, with Full Resolution and Inline 3D toggles and pass-through output.",
+  "inputs": [
+    {
+      "name": "in",
+      "label": "Image or 3D Model",
+      "description": "Image asset, image URL/data URI, or 3D GLB/GLTF mesh asset."
+    }
+  ],
+  "outputs": [
+    {
+      "name": "out",
+      "label": "Pass-Through",
+      "description": "Passes the input asset or value unchanged to downstream nodes."
+    }
+  ],
+  "properties": [
+    {
+      "key": "full_res",
+      "label": "Full Resolution Inline",
+      "type": "toggle",
+      "default": false
+    },
+    {
+      "key": "inline_3d",
+      "label": "Inline 3D Viewport",
+      "type": "toggle",
+      "default": true
+    },
+    {
+      "key": "lighting",
+      "label": "Lighting Preset",
+      "type": "select",
+      "default": "studio",
+      "options": ["studio", "dramatic", "outdoor", "none"]
+    },
+    {
+      "key": "shading",
+      "label": "Shading Mode",
+      "type": "select",
+      "default": "normal",
+      "options": ["normal", "solid-wire", "wireframe"]
+    },
+    {
+      "key": "auto_rotate",
+      "label": "Auto-Rotate",
+      "type": "toggle",
+      "default": false
+    }
+  ]
+}

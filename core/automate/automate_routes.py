@@ -482,6 +482,10 @@ class RunWorkflowBody(BaseModel):
     trigger_id: Optional[str]  = None  # node id of the specific trigger to run from
 
 
+class GateDecisionBody(BaseModel):
+    action: str = "continue"  # "continue" or "stop"
+
+
 # Run registry + history
 #
 # Every run gets an id.  While it is executing it can be cancelled; when it finishes a
@@ -635,6 +639,20 @@ async def cancel_run(run_id: str):
         raise HTTPException(404, "Run is not active (already finished, or unknown id)")
     executor.cancel()
     return {"ok": True, "run_id": run_id}
+
+
+@router.post("/runs/{run_id}/gates/{node_id}")
+async def resolve_run_gate(run_id: str, node_id: str, body: GateDecisionBody):
+    """Continue or stop a workflow paused at an interactive flow.pause gate."""
+    action = str(body.action or "").strip().lower()
+    if action not in ("continue", "stop"):
+        raise HTTPException(400, "Gate action must be 'continue' or 'stop'")
+    executor = _ACTIVE_RUNS.get(run_id)
+    if not executor:
+        raise HTTPException(404, "Run is not active (already finished, or unknown id)")
+    if not executor.resolve_gate(node_id, action):
+        raise HTTPException(409, "Node is not currently paused")
+    return {"ok": True, "run_id": run_id, "node_id": node_id, "action": action}
 
 
 @router.get("/runs/active")

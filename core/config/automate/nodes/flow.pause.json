@@ -1,0 +1,54 @@
+{
+  "type": "flow.pause",
+  "label": "Pause / Review Gate",
+  "category": "Flow",
+  "icon": "fa-pause-circle",
+  "color": "#f59e0b",
+  "description": "Optional checkpoint that pauses the workflow so you can inspect upstream results and click Continue or Stop. Toggle Pause Enabled OFF to pass right through.",
+  "inputs": [
+    {
+      "name": "in",
+      "label": "Input",
+      "description": "Value or asset to review and pass downstream."
+    },
+    {
+      "name": "enabled",
+      "label": "Pause Enabled",
+      "description": "Optional boolean toggle to enable or bypass this pause gate."
+    }
+  ],
+  "outputs": [
+    {
+      "name": "out",
+      "label": "Continue",
+      "description": "Passed-through value after continuing (or bypassing)."
+    },
+    {
+      "name": "decision",
+      "label": "Decision",
+      "description": "Gate decision: 'continued' or 'bypassed'."
+    }
+  ],
+  "properties": [
+    {
+      "key": "enabled",
+      "label": "Pause Enabled",
+      "type": "toggle",
+      "default": true
+    },
+    {
+      "key": "message",
+      "label": "Review Prompt",
+      "type": "text",
+      "default": "Review the output above before continuing.",
+      "placeholder": "Shown while paused"
+    },
+    {
+      "key": "on_stop",
+      "label": "When Stopped",
+      "type": "select",
+      "default": "stop_workflow",
+      "options": ["stop_workflow", "skip_branch"]
+    }
+  ]
+}

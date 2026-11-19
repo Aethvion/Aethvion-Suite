@@ -89,6 +89,14 @@ def output_viewer_3d(node: dict, inputs: dict[str, Any], ctx) -> dict[str, Any]:
     return {"mesh": val, "_viewer_3d": val, "_display": val}
 
 
+def output_preview(node: dict, inputs: dict[str, Any], ctx) -> dict[str, Any]:
+    """Pass through an image or 3D mesh asset and mark it for unified inline media preview."""
+    val = inputs.get("in")
+    if val is None:
+        val = inputs.get("image") if inputs.get("image") is not None else inputs.get("mesh")
+    return {"out": val, "_preview": val, "_display": val}
+
+
 def output_file(node: dict, inputs: dict[str, Any], ctx) -> dict[str, Any]:
     p        = node.get("properties", {})
     in_val   = inputs.get("in", "")

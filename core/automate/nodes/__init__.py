@@ -90,6 +90,7 @@ _REGISTRY: dict[str, Callable] = {
     "ai.text_to_speech":  media.ai_text_to_speech,
 
     # Models (Model Hub) — any endpoint: LLM, image, 3D, HTTP API, command-line tool
+    "image.kontext":     models.image_kontext,
     "image.prep_3d":     models.image_prep_3d,
     "model.run":         models.model_run,
     "model3d.generate":  models.model3d_generate,
@@ -108,6 +109,7 @@ _REGISTRY: dict[str, Callable] = {
     # Flow — sub-workflows, loops, retries
     "flow.for_each":    flow.flow_for_each,
     "flow.input":       flow.flow_input,
+    "flow.pause":       flow.flow_pause,
     "flow.retry_until": flow.flow_retry_until,
     "flow.return":      flow.flow_return,
     "flow.subworkflow": flow.flow_subworkflow,
@@ -128,6 +130,7 @@ _REGISTRY: dict[str, Callable] = {
     "output.clipboard": inputs_outputs.output_clipboard,
     "output.display":   inputs_outputs.output_display,
     "output.file":      inputs_outputs.output_file,
+    "output.preview":   inputs_outputs.output_preview,
     "output.viewer_3d": inputs_outputs.output_viewer_3d,
 
     # UI Custom Interface

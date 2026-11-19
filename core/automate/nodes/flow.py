@@ -253,3 +253,39 @@ def flow_retry_until(node: dict, inputs: dict[str, Any], ctx) -> dict[str, Any]:
         "attempts": attempt,
         "error":    "",
     }
+
+
+def flow_pause(node: dict, inputs: dict[str, Any], ctx) -> dict[str, Any]:
+    """Pause workflow execution for user review, or bypass immediately when toggled OFF."""
+    from core.automate.executor import NodeSkipped  # noqa: PLC0415
+
+    p = node.get("properties", {})
+    raw_enabled = inputs.get("enabled")
+    if raw_enabled is None:
+        raw_enabled = p.get("enabled", True)
+    enabled = (
+        raw_enabled.strip().lower() not in ("false", "0", "no", "off", "")
+        if isinstance(raw_enabled, str)
+        else bool(raw_enabled)
+    )
+
+    val = inputs.get("in")
+    if not enabled:
+        ctx._info("    Pause bypassed (toggle OFF)")
+        return {"out": val, "decision": "bypassed"}
+
+    message = str(p.get("message", "Review the output above before continuing.") or "").strip()
+    decision = ctx.wait_for_gate(
+        node.get("id", ""),
+        node.get("label") or "Pause / Review Gate",
+        message=message,
+        preview=val,
+    )
+    if decision == "stop":
+        on_stop = str(p.get("on_stop", "stop_workflow") or "stop_workflow").strip().lower()
+        if on_stop != "skip_branch":
+            ctx.cancel()
+        raise NodeSkipped("Stopped by user at pause gate")
+
+    ctx._info("    Resumed by user")
+    return {"out": val, "decision": "continued"}

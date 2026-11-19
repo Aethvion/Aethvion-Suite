@@ -75,8 +75,10 @@ class WorkflowExecutor:
         self.run_id: str = run_id or (parent.run_id if parent else f"run_{uuid.uuid4().hex[:12]}")
         self.parent      = parent
         self.depth: int  = (parent.depth + 1) if parent else 0
-        # Sub-workflow runs share the parent's cancel flag so one Stop ends everything.
+        # Sub-workflow runs share the parent's cancel flag and interactive gate registry.
         self._cancel_event: threading.Event = parent._cancel_event if parent else threading.Event()
+        self._gates_lock: threading.Lock    = parent._gates_lock if parent else threading.Lock()
+        self._gates: dict[str, dict[str, Any]] = parent._gates if parent else {}
         self._returns: dict[str, Any]       = {}
         self._pruned: set[str]              = set()
         self._prune_enabled: bool = (workflow.get("settings") or {}).get("prune_dead_branches", True) is not False
@@ -112,8 +114,63 @@ class WorkflowExecutor:
     # Cancellation / lineage helpers (used by node handlers)
 
     def cancel(self) -> None:
-        """Request the run to stop.  Running nodes finish; nothing new starts."""
+        """Request the run to stop.  Wakes any paused gates so running threads exit cleanly."""
         self._cancel_event.set()
+        with self._gates_lock:
+            for gate in self._gates.values():
+                if not gate.get("decision"):
+                    gate["decision"] = "stop"
+                gate["event"].set()
+
+    def wait_for_gate(
+        self,
+        node_id: str,
+        label: str,
+        message: str = "",
+        preview: Any = None,
+    ) -> str:
+        """Block execution at an interactive pause gate until Continued, Stopped, or Cancelled."""
+        evt = threading.Event()
+        with self._gates_lock:
+            if self.cancelled:
+                return "stop"
+            self._gates[node_id] = {"event": evt, "decision": None}
+            self._status[node_id] = "paused"
+
+        self._info(f"  ⏸ {label} — paused (waiting for Continue or Stop)")
+        self._emit({
+            "type": "node_status",
+            "node_id": node_id,
+            "status": "paused",
+            "run_id": self.run_id,
+            "message": message,
+            "preview": preview,
+        })
+
+        try:
+            while not evt.wait(timeout=0.5):
+                if self.cancelled:
+                    return "stop"
+            with self._gates_lock:
+                decision = (self._gates.get(node_id) or {}).get("decision")
+            if self.cancelled or decision == "stop":
+                return "stop"
+            return "continue"
+        finally:
+            with self._gates_lock:
+                self._gates.pop(node_id, None)
+
+    def resolve_gate(self, node_id: str, action: str) -> bool:
+        """Resolve a paused interactive gate with ``'continue'`` or ``'stop'``."""
+        if action not in ("continue", "stop"):
+            raise ValueError(f"Unsupported gate action: {action!r}")
+        with self._gates_lock:
+            gate = self._gates.get(node_id)
+            if not gate:
+                return False
+            gate["decision"] = action
+            gate["event"].set()
+            return True
 
     @property
     def cancelled(self) -> bool:

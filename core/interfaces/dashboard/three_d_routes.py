@@ -153,20 +153,32 @@ def _stop_worker_process(model: str) -> None:
             pass
 
 
-def _evict_other_heavy_workers(target_model: str) -> list[str]:
-    """Stop any other running heavy 3D worker so 24 GB VRAM is free for *target_model*."""
+def _evict_other_heavy_workers(target_model: Optional[str]) -> list[str]:
+    """Stop any running heavy 3D workers (and unload local image pipelines) to keep 24 GB VRAM free.
+
+    Pass ``target_model=None`` when loading a heavy image pipeline (e.g. FLUX.1 Kontext) to
+    stop all active heavy 3D workers without unloading the image engine itself.
+    """
     stopped: list[str] = []
-    if target_model not in _HEAVY_3D_MODELS:
+    if target_model is not None and target_model not in _HEAVY_3D_MODELS:
         return stopped
     for other in list(_WORKER_PROCESS):
         if other != target_model and other in _HEAVY_3D_MODELS:
             proc = _WORKER_PROCESS.get(other)
             if proc and proc.poll() is None:
-                logger.info(f"[3D] Evicting heavy worker '{other}' before starting '{target_model}' to free VRAM")
+                logger.info(f"[3D] Evicting heavy worker '{other}' before starting '{target_model or 'image-engine'}' to free VRAM")
                 _stop_worker_process(other)
                 stopped.append(other)
             else:
                 _stop_worker_process(other)
+    if target_model in _HEAVY_3D_MODELS:
+        try:
+            from core.image.local_image_engine import local_image_engine  # noqa: PLC0415
+            if local_image_engine.is_loaded:
+                logger.info(f"[3D] Unloading local image engine before starting '{target_model}' to free VRAM")
+                local_image_engine.unload()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[3D] Image engine unload skipped: {exc}")
     if stopped:
         time.sleep(1.0)
     return stopped

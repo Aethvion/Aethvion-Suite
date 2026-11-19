@@ -89,8 +89,21 @@ class LocalDiffusersEngine:
             logger.warning(f"[ImageEngine] Error clearing cache: {e}")
 
     def _detect_model_type(self, path: Path) -> str:
-        """Infer model architecture (sdxl vs sd15 vs flux) from file metadata and name."""
+        """Infer model architecture (flux_kontext vs flux vs sdxl vs sd15) from file/folder metadata and name."""
         name = path.name.lower()
+        if path.is_dir() and (path / "model_index.json").is_file():
+            try:
+                import json  # noqa: PLC0415
+                idx = json.loads((path / "model_index.json").read_text(encoding="utf-8"))
+                cls_name = str(idx.get("_class_name", "")).lower()
+                if "kontext" in cls_name or "kontext" in name:
+                    return "flux_kontext"
+                if "flux" in cls_name or "flux" in name:
+                    return "flux"
+            except Exception:
+                pass
+        if "kontext" in name:
+            return "flux_kontext"
         if "flux" in name:
             return "flux"
         if "xl" in name or "sdxl" in name:
@@ -99,12 +112,12 @@ class LocalDiffusersEngine:
 
     def load_model(self, checkpoint_path: Path, force_reload: bool = False):
         """
-        Load a .safetensors checkpoint into GPU memory with FP16 precision.
+        Load a .safetensors checkpoint or Diffusers directory into GPU memory.
         Reuses currently cached model if already loaded.
         """
         checkpoint_path = Path(checkpoint_path).resolve()
         if not checkpoint_path.exists():
-            raise FileNotFoundError(f"Checkpoint file not found: {checkpoint_path}")
+            raise FileNotFoundError(f"Checkpoint file or directory not found: {checkpoint_path}")
 
         path_str = str(checkpoint_path)
         if not force_reload and self.is_loaded and self._current_model_path == path_str:
@@ -123,11 +136,51 @@ class LocalDiffusersEngine:
         )
 
         model_type = self._detect_model_type(checkpoint_path)
-        logger.info(f"[ImageEngine] Loading {checkpoint_path.name} (type: {model_type}) into GPU VRAM (FP16)...")
+        if model_type in ("flux_kontext", "flux"):
+            try:
+                from core.interfaces.dashboard import three_d_routes  # noqa: PLC0415
+                three_d_routes._evict_other_heavy_workers(None)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[ImageEngine] Heavy 3D eviction skipped: {exc}")
+
+        logger.info(f"[ImageEngine] Loading {checkpoint_path.name} (type: {model_type}) into GPU VRAM...")
         start_t = time.time()
 
         try:
-            if model_type == "sdxl":
+            if model_type == "flux_kontext":
+                try:
+                    from diffusers import FluxKontextPipeline  # noqa: PLC0415
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "FluxKontextPipeline is unavailable — upgrade diffusers>=0.34.0 and accelerate."
+                    ) from exc
+
+                pipe = FluxKontextPipeline.from_pretrained(
+                    path_str,
+                    torch_dtype=torch.bfloat16,
+                )
+                try:
+                    if hasattr(pipe, "transformer") and hasattr(pipe.transformer, "enable_layerwise_casting"):
+                        pipe.transformer.enable_layerwise_casting(
+                            storage_dtype=torch.float8_e4m3fn,
+                            compute_dtype=torch.bfloat16,
+                        )
+                except Exception as cast_exc:  # noqa: BLE001
+                    logger.debug(f"[ImageEngine] Layerwise FP8 casting skipped: {cast_exc}")
+
+                if hasattr(pipe, "enable_model_cpu_offload"):
+                    pipe.enable_model_cpu_offload()
+                else:
+                    pipe.to(_DEVICE)
+                try:
+                    if hasattr(pipe, "vae"):
+                        if hasattr(pipe.vae, "enable_slicing"):
+                            pipe.vae.enable_slicing()
+                        if hasattr(pipe.vae, "enable_tiling"):
+                            pipe.vae.enable_tiling()
+                except Exception:
+                    pass
+            elif model_type == "sdxl":
                 pipe = StableDiffusionXLPipeline.from_single_file(
                     path_str,
                     torch_dtype=torch.float16,
@@ -144,6 +197,7 @@ class LocalDiffusersEngine:
                         pipe.scheduler.config,
                         use_karras_sigmas=True
                     )
+                pipe.to(_DEVICE)
             else:
                 # Default SD 1.5
                 pipe = StableDiffusionPipeline.from_single_file(
@@ -155,15 +209,14 @@ class LocalDiffusersEngine:
                     pipe.scheduler.config,
                     use_karras_sigmas=True
                 )
+                pipe.to(_DEVICE)
 
-            # Move to CUDA
-            pipe.to(_DEVICE)
-
-            # Enable attention slicing for safety
-            try:
-                pipe.enable_attention_slicing()
-            except Exception:
-                pass
+            # Enable attention slicing for safety on non-Flux pipelines
+            if model_type != "flux_kontext":
+                try:
+                    pipe.enable_attention_slicing()
+                except Exception:
+                    pass
 
             self._pipeline = pipe
             self._current_model_path = path_str
@@ -171,7 +224,7 @@ class LocalDiffusersEngine:
             self._last_used = time.time()
 
             load_sec = round(time.time() - start_t, 2)
-            alloc_gb = round(torch.cuda.memory_allocated(0) / (1024 ** 3), 2)
+            alloc_gb = round(torch.cuda.memory_allocated(0) / (1024 ** 3), 2) if torch.cuda.is_available() else 0.0
             logger.info(f"[ImageEngine] Checkpoint loaded in {load_sec}s. Active VRAM: {alloc_gb} GB.")
 
         except Exception as e:
@@ -184,8 +237,8 @@ class LocalDiffusersEngine:
         checkpoint_path: Path,
         prompt: str,
         negative_prompt: Optional[str] = None,
-        width: int = 1024,
-        height: int = 1024,
+        width: Optional[int] = 1024,
+        height: Optional[int] = 1024,
         steps: int = 25,
         cfg_scale: float = 7.0,
         seed: Optional[int] = None,
@@ -205,56 +258,85 @@ class LocalDiffusersEngine:
 
         generator = None
         if seed is not None and seed >= 0:
-            generator = torch.Generator(device=_DEVICE).manual_seed(seed)
-
-        logger.info(f"[ImageEngine] Generating {n} image(s) [{width}x{height}] with {steps} steps, CFG={cfg_scale}...")
-        start_t = time.time()
+            gen_dev = "cpu" if self._current_model_type == "flux_kontext" else _DEVICE
+            generator = torch.Generator(device=gen_dev).manual_seed(seed)
 
         pipe = self._pipeline
 
-        with torch.inference_mode():
-            # If img2img or inpainting requested
-            if input_image is not None and action in ["edit", "upscale", "expand"]:
-                from diffusers import (
-                    AutoPipelineForImage2Image,
-                    AutoPipelineForInpainting
-                )
-                if mask_image is not None and action in ["edit", "expand"]:
-                    inpaint_pipe = AutoPipelineForInpainting.from_pipe(pipe)
-                    output = inpaint_pipe(
-                        prompt=prompt,
-                        negative_prompt=negative_prompt or "",
-                        image=input_image,
-                        mask_image=mask_image,
-                        num_inference_steps=steps,
-                        guidance_scale=cfg_scale,
-                        generator=generator,
-                        num_images_per_prompt=n
+        if self._current_model_type == "flux_kontext":
+            if input_image is None:
+                raise ValueError("FLUX.1 Kontext Dev requires a reference input image.")
+            kontext_steps = int(steps or 24)
+            kontext_cfg = float(cfg_scale if cfg_scale is not None else 2.5)
+            kwargs: Dict[str, Any] = {
+                "image": input_image.convert("RGB"),
+                "prompt": prompt or "",
+                "num_inference_steps": kontext_steps,
+                "guidance_scale": kontext_cfg,
+                "num_images_per_prompt": n,
+            }
+            if generator is not None:
+                kwargs["generator"] = generator
+            if width is not None and height is not None:
+                kwargs["width"] = max(256, (int(width) // 16) * 16)
+                kwargs["height"] = max(256, (int(height) // 16) * 16)
+
+            logger.info(
+                f"[ImageEngine] FLUX.1 Kontext generating {n} image(s) "
+                f"steps={kontext_steps}, guidance={kontext_cfg}, size={kwargs.get('width', 'auto')}x{kwargs.get('height', 'auto')}..."
+            )
+            start_t = time.time()
+            with torch.inference_mode():
+                output = pipe(**kwargs)
+        else:
+            w = int(width or 1024)
+            h = int(height or 1024)
+            logger.info(f"[ImageEngine] Generating {n} image(s) [{w}x{h}] with {steps} steps, CFG={cfg_scale}...")
+            start_t = time.time()
+
+            with torch.inference_mode():
+                # If img2img or inpainting requested
+                if input_image is not None and action in ["edit", "img2img", "upscale", "expand"]:
+                    from diffusers import (
+                        AutoPipelineForImage2Image,
+                        AutoPipelineForInpainting
                     )
+                    if mask_image is not None and action in ["edit", "expand"]:
+                        inpaint_pipe = AutoPipelineForInpainting.from_pipe(pipe)
+                        output = inpaint_pipe(
+                            prompt=prompt,
+                            negative_prompt=negative_prompt or "",
+                            image=input_image,
+                            mask_image=mask_image,
+                            num_inference_steps=steps,
+                            guidance_scale=cfg_scale,
+                            generator=generator,
+                            num_images_per_prompt=n
+                        )
+                    else:
+                        img2img_pipe = AutoPipelineForImage2Image.from_pipe(pipe)
+                        output = img2img_pipe(
+                            prompt=prompt,
+                            negative_prompt=negative_prompt or "",
+                            image=input_image,
+                            strength=0.75 if action in ("edit", "img2img") else 0.4,
+                            num_inference_steps=steps,
+                            guidance_scale=cfg_scale,
+                            generator=generator,
+                            num_images_per_prompt=n
+                        )
                 else:
-                    img2img_pipe = AutoPipelineForImage2Image.from_pipe(pipe)
-                    output = img2img_pipe(
+                    # Text to Image
+                    output = pipe(
                         prompt=prompt,
                         negative_prompt=negative_prompt or "",
-                        image=input_image,
-                        strength=0.75 if action == "edit" else 0.4,
+                        width=w,
+                        height=h,
                         num_inference_steps=steps,
                         guidance_scale=cfg_scale,
                         generator=generator,
                         num_images_per_prompt=n
                     )
-            else:
-                # Text to Image
-                output = pipe(
-                    prompt=prompt,
-                    negative_prompt=negative_prompt or "",
-                    width=width,
-                    height=height,
-                    num_inference_steps=steps,
-                    guidance_scale=cfg_scale,
-                    generator=generator,
-                    num_images_per_prompt=n
-                )
 
         elapsed = round(time.time() - start_t, 2)
         logger.info(f"[ImageEngine] Generation finished in {elapsed}s.")

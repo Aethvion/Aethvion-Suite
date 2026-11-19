@@ -77,6 +77,26 @@
             "recommended": false
         },
         {
+            "id": "flux-kontext-dev-fp8",
+            "name": "FLUX.1 Kontext Dev (FP8)",
+            "provider": "Black Forest Labs",
+            "version": "1.0",
+            "format": "diffusers",
+            "size_label": "~20.3 GB",
+            "size_gb": 20.3,
+            "vram_gb": 16,
+            "ram_gb": 24,
+            "resolution": "1024x1024",
+            "recommended_steps": 24,
+            "recommended_cfg": 2.5,
+            "description": "Instruction-based local image editor (FP8 scaled). Ideal for converting detailed art into clean A-pose clay figures or neutral turnarounds before 3D generation.",
+            "tags": ["Image Edit", "FP8", "3D Prep", "16GB VRAM"],
+            "filename": "flux-kontext-dev-fp8",
+            "hf_repo": "AlekseyCalvin/Flux_Kontext_Dev_fp8_scaled_diffusers",
+            "hf_filename": "",
+            "recommended": true
+        },
+        {
             "id": "dreamshaper-xl",
             "name": "DreamShaper XL Lightning",
             "provider": "Lykon / Community",

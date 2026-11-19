@@ -104,18 +104,45 @@ def _image_endpoints() -> list[dict]:
     caps = ["image.generate", "image.edit"]
 
     suggested = (load_json(SUGGESTED_IMAGE_MODELS, default={}) or {}).get("image_models", [])
-    known_files: set[str] = set()
+    known_names: set[str] = set()
     for m in suggested:
         fn = m.get("filename") or ""
-        if fn and (LOCAL_MODELS_IMAGE / fn).exists():
-            known_files.add(fn.lower())
+        p = LOCAL_MODELS_IMAGE / fn if fn else None
+        is_diffusers = m.get("format") == "diffusers"
+        installed = bool(
+            p and (
+                (p.is_dir() and (p / "model_index.json").is_file() and not any(p.rglob("*.part")))
+                if is_diffusers
+                else p.exists()
+            )
+        )
+        if is_diffusers:
+            if fn:
+                known_names.add(fn.lower())
+            out.append(_ep(
+                f"image:{m.get('id', fn)}",
+                m.get("name", fn),
+                "suite-image",
+                caps,
+                description=m.get("description") or "Local Diffusers image editing/generation pipeline",
+                available=installed,
+                reason="" if installed else f"Not downloaded — download {m.get('name', fn)} from Model Hub > Image Models.",
+                group="Local image",
+            ))
+        elif installed:
+            known_names.add(fn.lower())
             out.append(_ep(f"image:{m.get('id', fn)}", m.get("name", fn), "suite-image", caps,
                            description="Local checkpoint (native GPU engine)", group="Local image"))
     if LOCAL_MODELS_IMAGE.exists():
         for f in sorted(LOCAL_MODELS_IMAGE.glob("*")):
-            if f.is_file() and f.suffix.lower() in (".safetensors", ".ckpt") and f.name.lower() not in known_files:
+            if f.name.lower() in known_names:
+                continue
+            if f.is_file() and f.suffix.lower() in (".safetensors", ".ckpt"):
                 out.append(_ep(f"image:local:{f.name}", f.stem, "suite-image", caps,
                                description="Custom local checkpoint", group="Local image"))
+            elif f.is_dir() and (f / "model_index.json").is_file() and not any(f.rglob("*.part")):
+                out.append(_ep(f"image:local:{f.name}", f.name, "suite-image", caps,
+                               description="Custom local Diffusers pipeline", group="Local image"))
 
     active: set[str] = set()
     reg = load_json(MODEL_REGISTRY, default={}) or {}

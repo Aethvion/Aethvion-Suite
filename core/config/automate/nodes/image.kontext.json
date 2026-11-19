@@ -1,0 +1,129 @@
+{
+  "type": "image.kontext",
+  "label": "FLUX.1 Kontext Edit",
+  "category": "Models",
+  "icon": "fa-wand-magic-sparkles",
+  "color": "#ec4899",
+  "description": "Edit or normalize an image with local FLUX.1 Kontext Dev (FP8) — e.g. turn complex character art into a clean A-pose clay figure before 3D generation. Disable to pass the image through unchanged.",
+  "inputs": [
+    {
+      "name": "image",
+      "label": "Reference Image",
+      "description": "Input image to restyle, normalize, or clean up."
+    },
+    {
+      "name": "prompt",
+      "label": "Edit Prompt",
+      "description": "Optional edit instruction (appended to preset, or full prompt when Preset = custom)."
+    },
+    {
+      "name": "enabled",
+      "label": "Enabled",
+      "description": "When false, bypasses Kontext and passes Reference Image through unchanged."
+    },
+    {
+      "name": "params",
+      "label": "Parameters",
+      "description": "Extra JSON parameters merged over node properties."
+    },
+    {
+      "name": "model",
+      "label": "Endpoint Override",
+      "description": "Overrides the image editing endpoint at runtime."
+    }
+  ],
+  "outputs": [
+    {
+      "name": "image",
+      "label": "Edited Image",
+      "description": "Edited image asset (or original Reference Image when bypassed)."
+    },
+    {
+      "name": "path",
+      "label": "File Path",
+      "description": "Local file path of the output image."
+    },
+    {
+      "name": "url",
+      "label": "URL",
+      "description": "URL of the output image."
+    },
+    {
+      "name": "error",
+      "label": "Error",
+      "description": "Error message if editing failed."
+    }
+  ],
+  "properties": [
+    {
+      "key": "enabled",
+      "label": "Enabled",
+      "type": "toggle",
+      "default": true
+    },
+    {
+      "key": "endpoint",
+      "label": "Model Endpoint",
+      "type": "model_select",
+      "source": "/api/modelhub/models?capability=image.edit",
+      "default": "image:flux-kontext-dev-fp8",
+      "placeholder": "image:flux-kontext-dev-fp8"
+    },
+    {
+      "key": "preset",
+      "label": "3D Prep Preset",
+      "type": "select",
+      "default": "clay_apose",
+      "options": ["clay_apose", "neutral_turnaround", "relight_studio", "custom"]
+    },
+    {
+      "key": "prompt",
+      "label": "Edit Prompt",
+      "type": "textarea",
+      "default": "",
+      "placeholder": "Optional extra instruction (or full prompt when Preset = custom)"
+    },
+    {
+      "key": "steps",
+      "label": "Steps",
+      "type": "number",
+      "default": 24,
+      "placeholder": "24"
+    },
+    {
+      "key": "guidance_scale",
+      "label": "Guidance Scale",
+      "type": "number",
+      "default": 2.5,
+      "placeholder": "2.5"
+    },
+    {
+      "key": "size",
+      "label": "Output Size",
+      "type": "select",
+      "default": "auto",
+      "options": ["auto", "1024x1024", "768x1024", "1024x768"]
+    },
+    {
+      "key": "seed",
+      "label": "Seed",
+      "type": "text",
+      "default": "",
+      "placeholder": "(blank = random)"
+    },
+    {
+      "key": "name",
+      "label": "Asset Name",
+      "type": "text",
+      "default": "",
+      "placeholder": "(blank = auto)"
+    },
+    {
+      "key": "tags",
+      "label": "Tags",
+      "type": "text",
+      "default": "kontext, 3d-prep",
+      "placeholder": "kontext, 3d-prep"
+    }
+  ]
+}

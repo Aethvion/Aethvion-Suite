@@ -189,6 +189,82 @@ def _is_enabled(inputs: dict, p: dict) -> bool:
     return bool(raw)
 
 
+# image.kontext — local FLUX.1 Kontext instruction image edit pre-step
+
+_KONTEXT_PRESETS: dict[str, str] = {
+    "clay_apose": (
+        "Transform this character into a clean full-body 3D-printable matte clay figurine standing "
+        "straight in a symmetrical A-pose on a small round base, arms extended slightly outward, "
+        "clean smooth forms, soft neutral studio lighting, plain solid light gray background, "
+        "remove dynamic props and floating ribbons, accurately preserving face, hair, outfit details, and colors."
+    ),
+    "neutral_turnaround": (
+        "Recreate this subject as a clean full-body symmetrical front-view studio figurine in a relaxed "
+        "A-pose, even diffuse lighting, plain solid neutral background, crisp silhouette, no props or "
+        "motion blur, preserving all character colors and outfit details."
+    ),
+    "relight_studio": (
+        "Clean up this image for 3D reconstruction: even soft studio lighting, remove harsh specular "
+        "glare, shadows, and background clutter onto a clean plain neutral background while keeping the subject exact."
+    ),
+}
+
+
+def image_kontext(node: dict, inputs: dict[str, Any], ctx) -> dict[str, Any]:
+    """Edit/normalize a reference image using FLUX.1 Kontext (or pass through when bypassed)."""
+    from core.assets import values  # noqa: PLC0415
+
+    ports = ("image", "path", "url")
+    val = require_input(ctx, node, inputs, "image", "reference image", ports)
+    if val is None:
+        return {**{k: None for k in ports}, "error": "No reference image connected."}
+
+    p = node.get("properties", {})
+    if not _is_enabled(inputs, p):
+        ctx._info("    FLUX.1 Kontext bypassed (disabled); passing original image through.")
+        return {
+            "image": val,
+            "path": values.local_path(val),
+            "url": val.get("url") if isinstance(val, dict) else None,
+            "error": "",
+        }
+
+    preset = str(p.get("preset", "clay_apose") or "clay_apose").strip().lower()
+    base_prompt = _KONTEXT_PRESETS.get(preset, "") if preset != "custom" else ""
+    user_prompt = _text_in(inputs, p, "prompt")
+    if base_prompt and user_prompt:
+        final_prompt = f"{base_prompt} {user_prompt}"
+    else:
+        final_prompt = user_prompt or base_prompt or _KONTEXT_PRESETS["clay_apose"]
+
+    try:
+        steps = int(p.get("steps", 24) or 24)
+    except (TypeError, ValueError):
+        steps = 24
+    try:
+        cfg_scale = float(p.get("guidance_scale", 2.5) if p.get("guidance_scale") is not None else 2.5)
+    except (TypeError, ValueError):
+        cfg_scale = 2.5
+
+    extra: dict[str, Any] = {
+        "action": "edit",
+        "steps": steps,
+        "cfg_scale": cfg_scale,
+        "size": str(p.get("size", "auto") or "auto"),
+    }
+    extra.update(_seed_param(p))
+    out = _invoke(
+        node,
+        {**inputs, "prompt": final_prompt},
+        ctx,
+        "image.edit",
+        extra_params=extra,
+        default_endpoint="image:flux-kontext-dev-fp8",
+    )
+    out["image"] = out.get("asset")
+    return out
+
+
 # image.prep_3d — clean background removal, tight crop & square padding for 3D generation
 
 def _remove_bg_via_3d_venv(img_bytes: bytes) -> tuple[bytes | None, str]:

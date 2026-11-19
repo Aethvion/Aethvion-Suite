@@ -372,7 +372,8 @@
                         const pct = (task.progress || 0).toFixed(1) + '%';
                         if (dlBar) dlBar.style.width = pct;
                         if (dlPercent) dlPercent.textContent = pct;
-                        if (dlStatus) dlStatus.textContent = `${task.speed_mbps || 0} MB/s`;
+                        const fileTag = task.current_file ? ` · ${task.current_file.split('/').pop()}` : '';
+                        if (dlStatus) dlStatus.textContent = `${task.speed_mbps || 0} MB/s${fileTag}`;
                     } else if (task.status === 'completed') {
                         clearInterval(interval);
                         if (dlBar) dlBar.style.width = '100%';

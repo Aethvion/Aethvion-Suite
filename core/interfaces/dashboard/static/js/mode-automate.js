@@ -1027,13 +1027,14 @@
         return null;
     }
 
-    var _ASSET_NODE_RE = /^(model\.|model3d\.|mesh\.|quality\.|asset\.|flow\.|input\.image$)/;
+    var _ASSET_NODE_RE = /^(model\.|model3d\.|mesh\.|quality\.|asset\.|flow\.|image\.|input\.image$)/;
 
     var _ASSET_ICONS = { image: 'fa-image', mesh: 'fa-cube', audio: 'fa-volume-high', video: 'fa-film',
                          text: 'fa-file-lines', json: 'fa-file-code', file: 'fa-file' };
 
     var _ThreeDViewerPromise = null;
     var _inline3DViewers = Object.create(null);
+    var _lastPreviewValues = Object.create(null);
     var _modal3DViewer = null;
     var _modal3DEscHandler = null;
 
@@ -1060,16 +1061,130 @@
             try { _inline3DViewers[nodeId].dispose(); } catch (_) {}
             delete _inline3DViewers[nodeId];
         }
+        var nodeEl = _e.canvasInner && _e.canvasInner.querySelector('.at-node[data-node-id="' + nodeId + '"]');
+        if (nodeEl) {
+            delete nodeEl.dataset.loadedMeshUrl;
+            delete nodeEl.dataset.inline3dActive;
+        }
     }
 
     function _disposeAll3DViewers() {
         Object.keys(_inline3DViewers).forEach(_disposeInline3DViewer);
+        _lastPreviewValues = Object.create(null);
     }
 
     function _applyViewerPreset(viewer, lighting, shading) {
         if (!viewer) return;
         try { viewer.setLightingPreset(lighting || 'studio'); } catch (_) {}
         try { viewer.setShadingMode(shading || 'normal'); } catch (_) {}
+    }
+
+    function _setNodeFullRes(nodeId, enabled) {
+        var nd = _active && _active.nodes.find(function (n) { return n.id === nodeId; });
+        var el = _e.canvasInner && _e.canvasInner.querySelector('.at-node[data-node-id="' + nodeId + '"]');
+        var isFull = !!enabled;
+        if (nd) {
+            if (!nd.properties) nd.properties = {};
+            nd.properties.full_res = isFull;
+        }
+        if (el) {
+            el.classList.toggle('at-node-fullres', isFull);
+            el.querySelectorAll('[data-toggle-fullres="' + nodeId + '"]').forEach(function (btn) {
+                btn.classList.toggle('active', isFull);
+                var sp = btn.querySelector('span');
+                if (sp) sp.textContent = isFull ? 'Compact' : 'Full Res';
+            });
+        }
+        if (_inline3DViewers[nodeId]) {
+            requestAnimationFrame(function () {
+                try { _inline3DViewers[nodeId].onResize(); } catch (_) {}
+                _renderConns();
+            });
+        } else {
+            requestAnimationFrame(_renderConns);
+        }
+    }
+
+    function _syncPauseStrip(nodeId, enabled) {
+        var isOn = enabled !== false && enabled !== 'false';
+        var el = _e.canvasInner && _e.canvasInner.querySelector('.at-node[data-node-id="' + nodeId + '"]');
+        if (!el) return;
+        var strip = el.querySelector('[data-pause-strip="' + nodeId + '"]');
+        if (!strip) return;
+        strip.classList.toggle('at-pause-on', isOn);
+        strip.classList.toggle('at-pause-off', !isOn);
+        var stateEl = strip.querySelector('[data-pause-label]');
+        if (stateEl) stateEl.textContent = isOn ? 'PAUSE ON' : 'BYPASS';
+        var cb = strip.querySelector('input[type="checkbox"]');
+        if (cb) cb.checked = isOn;
+    }
+
+    function _renderPauseGateBar(nodeId, runId, message) {
+        var el = _e.canvasInner && _e.canvasInner.querySelector('.at-node[data-node-id="' + nodeId + '"]');
+        if (!el) return;
+        var slot = el.querySelector('[data-pause-slot="' + nodeId + '"]') || el;
+        var existing = el.querySelector('.at-pause-gate-bar');
+        if (existing) existing.remove();
+        var bar = document.createElement('div');
+        bar.className = 'at-pause-gate-bar';
+        bar.innerHTML =
+            '<div class="at-pause-gate-msg"><i class="fas fa-pause-circle"></i><span>' +
+            _esc(message || 'Review the output before continuing.') +
+            '</span></div>' +
+            '<div class="at-pause-gate-actions">' +
+            '  <button type="button" class="at-pause-continue-btn" data-gate-action="continue" data-gate-node="' +
+                _esc(nodeId) + '" data-gate-run="' + _esc(runId || '') + '">' +
+            '    <i class="fas fa-play"></i> Continue' +
+            '  </button>' +
+            '  <button type="button" class="at-pause-stop-btn" data-gate-action="stop" data-gate-node="' +
+                _esc(nodeId) + '" data-gate-run="' + _esc(runId || '') + '">' +
+            '    <i class="fas fa-stop"></i> Stop' +
+            '  </button>' +
+            '</div>';
+        ['mousedown', 'pointerdown'].forEach(function (ev) {
+            bar.addEventListener(ev, function (e) { e.stopPropagation(); });
+        });
+        slot.appendChild(bar);
+        requestAnimationFrame(_renderConns);
+    }
+
+    function _clearPauseGateBar(nodeId) {
+        var el = _e.canvasInner && _e.canvasInner.querySelector('.at-node[data-node-id="' + nodeId + '"]');
+        if (!el) return;
+        var bar = el.querySelector('.at-pause-gate-bar');
+        if (bar) {
+            bar.remove();
+            requestAnimationFrame(_renderConns);
+        }
+    }
+
+    function _sendGateDecision(nodeId, runId, action, clickedBtn) {
+        var rid = runId || _activeRunId;
+        if (!rid) {
+            _toast('No active workflow run found to resume.', true);
+            return;
+        }
+        var el = _e.canvasInner && _e.canvasInner.querySelector('.at-node[data-node-id="' + nodeId + '"]');
+        if (el) {
+            el.querySelectorAll('.at-pause-gate-bar button').forEach(function (b) { b.disabled = true; });
+        }
+        if (clickedBtn) {
+            clickedBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> ' +
+                (action === 'continue' ? 'Resuming…' : 'Stopping…');
+        }
+        fetch('/api/automate/runs/' + encodeURIComponent(rid) + '/gates/' + encodeURIComponent(nodeId), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: action }),
+        }).then(function (res) {
+            if (!res.ok) return res.text().then(function (t) { throw new Error(t || ('HTTP ' + res.status)); });
+            _clearPauseGateBar(nodeId);
+        }).catch(function (err) {
+            _toast('Gate action failed: ' + err.message, true);
+            if (el) {
+                el.querySelectorAll('.at-pause-gate-bar button').forEach(function (b) { b.disabled = false; });
+            }
+        });
     }
 
     function _open3DViewerModal(ref) {
@@ -1234,6 +1349,11 @@
         var hostEl = card.querySelector('.at-viewer3d-host');
         var statusEl = card.querySelector('.at-viewer3d-status');
         var barEl = card.querySelector('.at-viewer3d-bar');
+        var nodeEl = _e.canvasInner && _e.canvasInner.querySelector('.at-node[data-node-id="' + nodeId + '"]');
+        if (nodeEl) {
+            nodeEl.dataset.loadedMeshUrl = ref.url;
+            nodeEl.dataset.inline3dActive = '1';
+        }
         ['mousedown', 'pointerdown', 'wheel'].forEach(function (ev) {
             hostEl.addEventListener(ev, function (e) { e.stopPropagation(); });
             barEl.addEventListener(ev, function (e) { e.stopPropagation(); });
@@ -1288,6 +1408,210 @@
                 statusEl.classList.add('is-error');
             }
         });
+    }
+
+    function _renderMediaPreviewCard(nodeId, nd, val) {
+        var wrap = _e.canvasInner && _e.canvasInner.querySelector('[data-node-result="' + nodeId + '"]');
+        var body = wrap && wrap.querySelector('[data-node-result-body="' + nodeId + '"]');
+        var nodeEl = _e.canvasInner && _e.canvasInner.querySelector('.at-node[data-node-id="' + nodeId + '"]');
+        if (!wrap || !body) return;
+
+        _lastPreviewValues[nodeId] = val;
+        var props = (nd && nd.properties) || {};
+        var fullRes = !!props.full_res;
+        var inline3d = props.inline_3d !== false;
+        if (nodeEl) nodeEl.classList.toggle('at-node-fullres', fullRes);
+
+        var ref = _firstAssetRef(val);
+        var fname = ref ? _assetFilename(ref) : '';
+        var isMesh = Boolean(ref && (ref.kind === 'mesh' || /\.(glb|gltf)$/i.test(fname)));
+        var dataImgUri = (!ref && typeof val === 'string' && val.startsWith('data:image/')) ? val : '';
+        var isImage = Boolean(
+            dataImgUri ||
+            (ref && (ref.kind === 'image' || /\.(png|jpe?g|webp|gif|bmp)$/i.test(fname)))
+        );
+
+        if (isMesh && ref && ref.url) {
+            // Skip redundant WebGL reload when same mesh URL is already active inline
+            if (inline3d && nodeEl && nodeEl.dataset.loadedMeshUrl === ref.url &&
+                nodeEl.dataset.inline3dActive === '1' && _inline3DViewers[nodeId]) {
+                _setNodeFullRes(nodeId, fullRes);
+                wrap.style.display = '';
+                return;
+            }
+            _disposeInline3DViewer(nodeId);
+            if (!inline3d) {
+                body.innerHTML = '';
+                var previewWrap = document.createElement('div');
+                previewWrap.className = 'at-preview-wrap';
+                previewWrap.appendChild(_assetPreviewEl(ref));
+                var bar = document.createElement('div');
+                bar.className = 'at-preview-bar';
+                bar.innerHTML =
+                    '<button type="button" class="at-v3d-btn" data-toggle-inline3d="' + _esc(nodeId) + '" title="Enable inline 3D viewport inside node">' +
+                    '  <i class="fas fa-cube"></i> <span>Inline 3D</span>' +
+                    '</button>' +
+                    '<button type="button" class="at-v3d-btn' + (fullRes ? ' active' : '') + '" data-toggle-fullres="' + _esc(nodeId) + '" title="Toggle full-resolution card">' +
+                    '  <i class="fas fa-expand-alt"></i> <span>' + (fullRes ? 'Compact' : 'Full Res') + '</span>' +
+                    '</button>';
+                ['mousedown', 'pointerdown'].forEach(function (ev) {
+                    bar.addEventListener(ev, function (e) { e.stopPropagation(); });
+                });
+                previewWrap.appendChild(bar);
+                body.appendChild(previewWrap);
+                wrap.style.display = '';
+                return;
+            }
+
+            // Inline interactive Three.js PBR viewport inside Preview node
+            var lights = ['studio', 'dramatic', 'outdoor', 'none'];
+            var shades = ['normal', 'solid-wire', 'wireframe'];
+            var curLight = lights.indexOf(props.lighting || 'studio') >= 0 ? (props.lighting || 'studio') : 'studio';
+            var curShade = shades.indexOf(props.shading || 'normal') >= 0 ? (props.shading || 'normal') : 'normal';
+            var autoRotate = !!props.auto_rotate;
+
+            body.innerHTML = '';
+            var card = document.createElement('div');
+            card.className = 'at-viewer3d-wrap at-preview-wrap';
+            card.innerHTML =
+                '<div class="at-viewer3d-host">' +
+                '  <div class="at-viewer3d-status">Loading 3D preview…</div>' +
+                '</div>' +
+                '<div class="at-viewer3d-bar">' +
+                '  <button type="button" class="at-v3d-btn active" data-toggle-inline3d="' + _esc(nodeId) + '" title="Toggle inline 3D viewport"><i class="fas fa-cube"></i> <span>Inline 3D</span></button>' +
+                '  <button type="button" class="at-v3d-btn' + (fullRes ? ' active' : '') + '" data-toggle-fullres="' + _esc(nodeId) + '" title="Toggle large inline viewport"><i class="fas fa-expand-alt"></i> <span>' + (fullRes ? 'Compact' : 'Full Res') + '</span></button>' +
+                '  <button type="button" class="at-v3d-btn" data-v3d-light title="Cycle lighting preset"><i class="fas fa-sun"></i> <span>' + _esc(curLight) + '</span></button>' +
+                '  <button type="button" class="at-v3d-btn" data-v3d-shade title="Cycle shading mode"><i class="fas fa-border-all"></i> <span>' + _esc(curShade === 'normal' ? 'solid' : curShade) + '</span></button>' +
+                '  <button type="button" class="at-v3d-btn" data-v3d-reset title="Reset camera"><i class="fas fa-crosshairs"></i></button>' +
+                '  <button type="button" class="at-v3d-btn" data-v3d-expand title="Pop out modal 3D viewer"><i class="fas fa-up-right-from-square"></i></button>' +
+                '  <a class="at-v3d-btn at-v3d-dl" href="' + _esc(ref.url + '?download=1') + '" download="' + _esc(fname) + '" title="Download ' + _esc(fname) + '"><i class="fas fa-download"></i> .glb</a>' +
+                '</div>';
+            body.appendChild(card);
+            wrap.style.display = '';
+
+            var hostEl = card.querySelector('.at-viewer3d-host');
+            var statusEl = card.querySelector('.at-viewer3d-status');
+            var barEl = card.querySelector('.at-viewer3d-bar');
+            if (nodeEl) {
+                nodeEl.dataset.loadedMeshUrl = ref.url;
+                nodeEl.dataset.inline3dActive = '1';
+            }
+            ['mousedown', 'pointerdown', 'wheel'].forEach(function (ev) {
+                hostEl.addEventListener(ev, function (e) { e.stopPropagation(); });
+                barEl.addEventListener(ev, function (e) { e.stopPropagation(); });
+            });
+
+            _getThreeDViewerClass().then(function (ThreeDViewer) {
+                if (!hostEl.isConnected) return;
+                _disposeInline3DViewer(nodeId);
+                if (nodeEl) {
+                    nodeEl.dataset.loadedMeshUrl = ref.url;
+                    nodeEl.dataset.inline3dActive = '1';
+                }
+                var viewer = new ThreeDViewer(hostEl, { compact: true, stopPropagation: true, autoRotate: autoRotate });
+                _inline3DViewers[nodeId] = viewer;
+                _applyViewerPreset(viewer, curLight, curShade);
+
+                hostEl.addEventListener('viewer-loaded', function () {
+                    if (statusEl) statusEl.style.display = 'none';
+                    viewer.onResize();
+                });
+                hostEl.addEventListener('viewer-error', function () {
+                    if (statusEl) {
+                        statusEl.textContent = 'Could not load GLB';
+                        statusEl.classList.add('is-error');
+                    }
+                });
+
+                var lightBtn = barEl.querySelector('[data-v3d-light]');
+                var shadeBtn = barEl.querySelector('[data-v3d-shade]');
+                lightBtn.addEventListener('click', function (e) {
+                    e.stopPropagation();
+                    curLight = lights[(lights.indexOf(curLight) + 1) % lights.length];
+                    lightBtn.querySelector('span').textContent = curLight;
+                    viewer.setLightingPreset(curLight);
+                });
+                shadeBtn.addEventListener('click', function (e) {
+                    e.stopPropagation();
+                    curShade = shades[(shades.indexOf(curShade) + 1) % shades.length];
+                    shadeBtn.querySelector('span').textContent = curShade === 'normal' ? 'solid' : curShade;
+                    viewer.setShadingMode(curShade);
+                });
+                barEl.querySelector('[data-v3d-reset]').addEventListener('click', function (e) {
+                    e.stopPropagation();
+                    viewer.resetCamera();
+                });
+                barEl.querySelector('[data-v3d-expand]').addEventListener('click', function (e) {
+                    e.stopPropagation();
+                    _open3DViewerModal(ref);
+                });
+
+                requestAnimationFrame(function () { viewer.onResize(); });
+                viewer.loadModel(ref.url).catch(function () {});
+            }).catch(function (err) {
+                if (statusEl) {
+                    statusEl.textContent = '3D viewer error: ' + err.message;
+                    statusEl.classList.add('is-error');
+                }
+            });
+            return;
+        }
+
+        _disposeInline3DViewer(nodeId);
+        if (isImage) {
+            var imgSrc = dataImgUri || (ref && ref.url) || '';
+            body.innerHTML = '';
+            var pWrap = document.createElement('div');
+            pWrap.className = 'at-preview-wrap';
+            var stage = document.createElement('div');
+            stage.className = 'at-preview-stage';
+            var imgEl = document.createElement('img');
+            imgEl.className = 'at-node-result-img';
+            imgEl.src = imgSrc;
+            imgEl.alt = fname || 'Preview';
+            var dimEl = document.createElement('span');
+            dimEl.className = 'at-preview-dim';
+            dimEl.textContent = '…';
+            imgEl.addEventListener('load', function () {
+                if (imgEl.naturalWidth && imgEl.naturalHeight) {
+                    dimEl.textContent = imgEl.naturalWidth + '×' + imgEl.naturalHeight;
+                }
+                requestAnimationFrame(_renderConns);
+            });
+            stage.appendChild(imgEl);
+            pWrap.appendChild(stage);
+
+            var imgBar = document.createElement('div');
+            imgBar.className = 'at-preview-bar';
+            imgBar.appendChild(dimEl);
+            var fullBtn = document.createElement('button');
+            fullBtn.type = 'button';
+            fullBtn.className = 'at-v3d-btn' + (fullRes ? ' active' : '');
+            fullBtn.dataset.toggleFullres = nodeId;
+            fullBtn.title = 'Toggle full-resolution inline view';
+            fullBtn.innerHTML = '<i class="fas fa-expand-alt"></i> <span>' + (fullRes ? 'Compact' : 'Full Res') + '</span>';
+            imgBar.appendChild(fullBtn);
+
+            if (ref && ref.url) {
+                var openLink = document.createElement('a');
+                openLink.className = 'at-v3d-btn at-v3d-dl';
+                openLink.href = ref.url;
+                openLink.target = '_blank';
+                openLink.rel = 'noopener';
+                openLink.title = 'Open image in new tab';
+                openLink.innerHTML = '<i class="fas fa-up-right-from-square"></i> Open';
+                imgBar.appendChild(openLink);
+            }
+            ['mousedown', 'pointerdown'].forEach(function (ev) {
+                imgBar.addEventListener(ev, function (e) { e.stopPropagation(); });
+            });
+            pWrap.appendChild(imgBar);
+            body.appendChild(pWrap);
+            wrap.style.display = '';
+            return;
+        }
+
+        _showDisplayOutput(nodeId, val);
     }
 
     function _assetPreviewEl(ref) {
@@ -1438,6 +1762,23 @@
                     // would otherwise wipe those nodes' visual state and display output.
                     if (!allowedIds || allowedIds.has(ev.node_id)) {
                         _setNodeExecState(ev.node_id, ev.status, ev.duration_ms);
+                        if (ev.status === 'paused') {
+                            _setExecPanelPaused();
+                            _renderPauseGateBar(ev.node_id, ev.run_id || _activeRunId, ev.message, ev.preview);
+                        } else {
+                            _clearPauseGateBar(ev.node_id);
+                            if (ev.status === 'running') _setExecPanelRunningStatus();
+                            if (ev.status === 'done' && ev.outputs) {
+                                if (!_lastExecData) {
+                                    _lastExecData = { node_status: {}, node_outputs: {}, node_errors: {} };
+                                }
+                                _lastExecData.node_status[ev.node_id] = 'done';
+                                _lastExecData.node_outputs[ev.node_id] = ev.outputs;
+                                var liveNd = _active && _active.nodes.find(function (n) { return n.id === ev.node_id; });
+                                if (liveNd) _applySingleNodeOutput(ev.node_id, liveNd, ev.outputs);
+                                _renderConns();
+                            }
+                        }
                     }
                 } else if (ev.type === 'log') {
                     _appendExecLogEntry(ev);
@@ -1452,16 +1793,33 @@
     }
 
     /** Open the execution log panel immediately showing a "Running…" status. */
-    function _openExecPanelRunning() {
-        var panel    = document.getElementById('at-exec-panel');
-        var logView  = document.getElementById('at-exec-log-view');
+    function _setExecPanelRunningStatus() {
         var statusEl = document.getElementById('at-exec-panel-status');
         var textEl   = document.getElementById('at-exec-status-text');
-        if (!panel) return;
+        if (!statusEl) return;
         statusEl.className = 'at-exec-panel-status running';
         var icon = statusEl.querySelector('i');
         if (icon) icon.className = 'fas fa-spinner fa-spin';
         if (textEl) textEl.textContent = 'Running…';
+    }
+
+    function _setExecPanelPaused() {
+        var panel    = document.getElementById('at-exec-panel');
+        var statusEl = document.getElementById('at-exec-panel-status');
+        var textEl   = document.getElementById('at-exec-status-text');
+        if (!statusEl) return;
+        statusEl.className = 'at-exec-panel-status paused';
+        var icon = statusEl.querySelector('i');
+        if (icon) icon.className = 'fas fa-pause-circle';
+        if (textEl) textEl.textContent = 'Paused — review & Continue or Stop';
+        if (panel) panel.classList.add('at-open');
+    }
+
+    function _openExecPanelRunning() {
+        var panel   = document.getElementById('at-exec-panel');
+        var logView = document.getElementById('at-exec-log-view');
+        if (!panel) return;
+        _setExecPanelRunningStatus();
         if (logView) logView.innerHTML = '';
         panel.classList.add('at-open');
     }
@@ -1488,18 +1846,19 @@
         if (!_e.canvasInner) return;
         _e.canvasInner.querySelectorAll('.at-node').forEach(function (el) {
             if (restrictToIds && !restrictToIds.has(el.dataset.nodeId)) return;
-            el.classList.remove('at-exec-running', 'at-exec-done', 'at-exec-error', 'at-exec-skipped', 'at-exec-pending');
+            el.classList.remove('at-exec-running', 'at-exec-paused', 'at-exec-done', 'at-exec-error', 'at-exec-skipped', 'at-exec-pending');
             var badge = el.querySelector('.at-node-exec-badge');
             if (badge) badge.remove();
             var errBar = el.querySelector('.at-node-error-bar');
             if (errBar) errBar.remove();
+            _clearPauseGateBar(el.dataset.nodeId);
         });
     }
 
     function _setNodeExecState(nodeId, state, durationMs) {
         var el = _e.canvasInner && _e.canvasInner.querySelector('[data-node-id="' + nodeId + '"].at-node');
         if (!el) return;
-        el.classList.remove('at-exec-pending', 'at-exec-running', 'at-exec-done', 'at-exec-error', 'at-exec-skipped');
+        el.classList.remove('at-exec-pending', 'at-exec-running', 'at-exec-paused', 'at-exec-done', 'at-exec-error', 'at-exec-skipped');
         el.classList.add('at-exec-' + state);
 
         var hdr = el.querySelector('.at-node-hdr');
@@ -1507,7 +1866,7 @@
             var oldBadge = hdr.querySelector('.at-node-exec-badge');
             if (oldBadge) oldBadge.remove();
 
-            if (state === 'running' || state === 'done' || state === 'error' || state === 'skipped') {
+            if (state === 'running' || state === 'paused' || state === 'done' || state === 'error' || state === 'skipped') {
                 var badge = document.createElement('span');
                 badge.className = 'at-node-exec-badge ' + state;
                 var timeStr = (durationMs !== undefined && durationMs !== null)
@@ -1515,6 +1874,8 @@
                     : '';
                 if (state === 'running') {
                     badge.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
+                } else if (state === 'paused') {
+                    badge.textContent = '⏸ Paused';
                 } else if (state === 'done') {
                     badge.textContent = timeStr ? '✓ ' + timeStr : '✓';
                 } else if (state === 'error') {
@@ -1526,6 +1887,37 @@
                 if (del) hdr.insertBefore(badge, del);
                 else hdr.appendChild(badge);
             }
+        }
+    }
+
+    function _applySingleNodeOutput(nodeId, nd, outs) {
+        if (!nd || !outs) return;
+        if (nd.type.startsWith('ai.') && outs.out) {
+            _updateAINodeResult(nodeId, _to_str(outs.out), true);
+        }
+        // Image generation: show the picture itself, not just its file path
+        if (nd.type === 'ai.generate_image' && _isAssetRef(outs.image)) {
+            _showDisplayOutput(nodeId, outs.image);
+        }
+        // Model / asset / flow nodes: asset preview and a short summary on the card
+        if (_ASSET_NODE_RE.test(nd.type)) {
+            _showNodeCardSummary(nodeId, nd, outs);
+        }
+        if (nd.type === 'output.display') {
+            var val = outs._display !== undefined ? outs._display : outs.out;
+            _showDisplayOutput(nodeId, val);
+        }
+        if (nd.type === 'output.preview') {
+            var pVal = outs._preview !== undefined ? outs._preview : (outs.out !== undefined ? outs.out : outs._display);
+            _renderMediaPreviewCard(nodeId, nd, pVal);
+        }
+        if (nd.type === 'output.viewer_3d') {
+            var vVal = outs._viewer_3d !== undefined ? outs._viewer_3d : (outs.mesh !== undefined ? outs.mesh : outs._display);
+            _renderViewer3DCard(nodeId, nd, vVal);
+        }
+        // Screenshot / camera_capture — show image preview on the node card
+        if ((nd.type === 'action.screenshot' || nd.type === 'action.camera_capture') && outs.image) {
+            _showDisplayOutput(nodeId, outs.image);
         }
     }
 
@@ -1568,34 +1960,11 @@
                 el.appendChild(errBar);
             }
 
-            // Show output on AI / display nodes
+            // Show output on AI / display / preview nodes
             var nd = _active && _active.nodes.find(function (n) { return n.id === nodeId; });
             if (!nd) return;
             var outs = outputs[nodeId] || {};
-
-            if (nd.type.startsWith('ai.') && outs.out) {
-                _updateAINodeResult(nodeId, _to_str(outs.out), true);
-            }
-            // Image generation: show the picture itself, not just its file path
-            if (nd.type === 'ai.generate_image' && _isAssetRef(outs.image)) {
-                _showDisplayOutput(nodeId, outs.image);
-            }
-            // Model / asset / flow nodes: asset preview and a short summary on the card
-            if (_ASSET_NODE_RE.test(nd.type)) {
-                _showNodeCardSummary(nodeId, nd, outs);
-            }
-            if (nd.type === 'output.display') {
-                var val = outs._display !== undefined ? outs._display : outs.out;
-                _showDisplayOutput(nodeId, val);
-            }
-            if (nd.type === 'output.viewer_3d') {
-                var vVal = outs._viewer_3d !== undefined ? outs._viewer_3d : (outs.mesh !== undefined ? outs.mesh : outs._display);
-                _renderViewer3DCard(nodeId, nd, vVal);
-            }
-            // Screenshot / camera_capture — show image preview on the node card
-            if ((nd.type === 'action.screenshot' || nd.type === 'action.camera_capture') && outs.image) {
-                _showDisplayOutput(nodeId, outs.image);
-            }
+            _applySingleNodeOutput(nodeId, nd, outs);
         });
 
         // Re-render connections so data flow pulses appear on all wires that carried data!
@@ -2740,16 +3109,21 @@
 
         const isAI        = nd.type.startsWith('ai.');
         const isDisplay   = nd.type === 'output.display';
+        const isPreview   = nd.type === 'output.preview';
         const isViewer3D  = nd.type === 'output.viewer_3d';
+        const isPause     = nd.type === 'flow.pause';
         const isCapture   = nd.type === 'action.screenshot' || nd.type === 'action.camera_capture';
         const isSchedule  = nd.type === 'trigger.schedule';
         const isTextInput = nd.type === 'input.text' || nd.type === 'input.number' || nd.type === 'input.list';
         const isGlobal    = nd.type && nd.type.startsWith('global.');
         const isTrigger   = nd.type.startsWith('trigger.');
         const isAssetNode = _ASSET_NODE_RE.test(nd.type);   // model / asset / flow nodes
-        const showResult  = (isAI && nd.properties['show_result'] !== false) || isDisplay || isViewer3D;
+        const showResult  = (isAI && nd.properties['show_result'] !== false) || isDisplay || isPreview || isViewer3D;
+        const isFullRes   = !!(nd.properties && nd.properties['full_res']);
 
         if (isViewer3D) el.classList.add('at-node-viewer3d');
+        if (isPreview)  el.classList.add('at-node-preview');
+        if (isFullRes)  el.classList.add('at-node-fullres');
 
         // AI extra bar: model badge + test button
         const aiBarHtml = isAI
@@ -2763,18 +3137,33 @@
               '</div>'
             : '';
 
-        // Result panel — hidden until test/execution returns data
-        // Also shown for screenshot / camera_capture so the image preview appears on the node card
-        const resultHtml = (isAI || isDisplay || isViewer3D || isCapture || isAssetNode)
+        const hdrTitle = isCapture ? 'Preview' : (isPreview ? 'Media Preview' : (isViewer3D ? '3D Viewer' : 'Result'));
+        const hdrIcon  = (isCapture || isPreview) ? 'eye' : ((isAssetNode || isViewer3D) ? 'cube' : 'sparkles');
+        const resultHtml = (isAI || isDisplay || isPreview || isViewer3D || isCapture || isAssetNode)
             ? '<div class="at-node-result" data-node-result="' + nd.id + '" style="display:none">' +
               '  <div class="at-node-result-hdr">' +
-              '    <span><i class="fas fa-' + (isCapture ? 'image' : ((isAssetNode || isViewer3D) ? 'cube' : 'sparkles')) + '"></i> ' +
-                       (isCapture ? 'Preview' : (isViewer3D ? '3D Viewer' : 'Result')) + '</span>' +
-              '    <button class="at-node-result-close" data-close-result="' + nd.id + '">✕</button>' +
+              '    <span><i class="fas fa-' + hdrIcon + '"></i> ' + hdrTitle + '</span>' +
+              '    <div class="at-node-result-hdr-actions">' +
+              '      <button type="button" class="at-node-result-expand' + (isFullRes ? ' active' : '') + '" data-toggle-fullres="' + nd.id + '" title="Toggle full-resolution inline view"><i class="fas fa-expand-alt"></i></button>' +
+              '      <button type="button" class="at-node-result-close" data-close-result="' + nd.id + '">✕</button>' +
+              '    </div>' +
               '  </div>' +
               '  <div class="at-node-result-body" data-node-result-body="' + nd.id + '"></div>' +
               '</div>'
             : '';
+
+        const pauseHtml = (function () {
+            if (!isPause) return '';
+            const enabled = !nd.properties || nd.properties.enabled !== false;
+            return '<div class="at-pause-strip ' + (enabled ? 'at-pause-on' : 'at-pause-off') + '" data-pause-strip="' + nd.id + '">' +
+                   '  <span class="at-pause-state-badge" data-pause-label>' + (enabled ? 'PAUSE ON' : 'BYPASS') + '</span>' +
+                   '  <label class="at-prop-toggle at-pause-quick-toggle" title="Toggle pause gate ON / OFF">' +
+                   '    <input type="checkbox" data-pause-toggle="' + nd.id + '"' + (enabled ? ' checked' : '') + '>' +
+                   '    <span class="at-prop-toggle-pill"></span>' +
+                   '  </label>' +
+                   '</div>' +
+                   '<div class="at-pause-gate-slot" data-pause-slot="' + nd.id + '"></div>';
+        }());
 
         // Compact schedule list — shown on the node card for schedule nodes
         const schedHtml = isSchedule ? _buildScheduleCardHtml(nd) : '';
@@ -2843,6 +3232,7 @@
             valuePreviewHtml +
             globalHtml +
             trigNameHtml +
+            pauseHtml +
             aiBarHtml +
             resultHtml;
 
@@ -4447,6 +4837,12 @@
                     // Update show_result live on node
                     if (prop.key === 'show_result') {
                         _updateAINodeResult(nd.id, null, check.checked);
+                    } else if (prop.key === 'full_res') {
+                        _setNodeFullRes(nd.id, check.checked);
+                    } else if (prop.key === 'inline_3d' && nd.type === 'output.preview' && _lastPreviewValues[nd.id] !== undefined) {
+                        _renderMediaPreviewCard(nd.id, nd, _lastPreviewValues[nd.id]);
+                    } else if (prop.key === 'enabled' && nd.type === 'flow.pause') {
+                        _syncPauseStrip(nd.id, check.checked);
                     }
                 });
                 const pill = document.createElement('span');
@@ -6281,6 +6677,61 @@
                 if (wrap) wrap.style.display = 'none';
                 return;
             }
+            // Full-resolution inline preview toggle
+            const fullBtn = e.target.closest('[data-toggle-fullres]');
+            if (fullBtn) {
+                e.stopPropagation();
+                const nid = fullBtn.dataset.toggleFullres;
+                const nd = _active && _active.nodes.find(function (n) { return n.id === nid; });
+                const next = !(nd && nd.properties && nd.properties.full_res);
+                _setNodeFullRes(nid, next);
+                _markDirty();
+                if (_selNodeId === nid && _selNodeIds.size === 1) _openProps(nid);
+                return;
+            }
+            // Inline 3D viewport toggle on Media Preview node
+            const inline3dBtn = e.target.closest('[data-toggle-inline3d]');
+            if (inline3dBtn) {
+                e.stopPropagation();
+                const nid = inline3dBtn.dataset.toggleInline3d;
+                const nd = _active && _active.nodes.find(function (n) { return n.id === nid; });
+                if (nd) {
+                    if (!nd.properties) nd.properties = {};
+                    nd.properties.inline_3d = (nd.properties.inline_3d === false);
+                    _markDirty();
+                    if (_lastPreviewValues[nid] !== undefined) {
+                        _renderMediaPreviewCard(nid, nd, _lastPreviewValues[nid]);
+                    }
+                    if (_selNodeId === nid && _selNodeIds.size === 1) _openProps(nid);
+                }
+                return;
+            }
+            // Quick Pause ON/OFF toggle on flow.pause card
+            const pauseLabelEl = e.target.closest('.at-pause-quick-toggle');
+            if (pauseLabelEl) {
+                e.stopPropagation();
+                const cb = pauseLabelEl.querySelector('[data-pause-toggle]');
+                if (cb && e.target !== cb) return; // label click fires input change cleanly below
+                if (cb) {
+                    const nid = cb.dataset.pauseToggle;
+                    const nd = _active && _active.nodes.find(function (n) { return n.id === nid; });
+                    if (nd) {
+                        if (!nd.properties) nd.properties = {};
+                        nd.properties.enabled = cb.checked;
+                        _syncPauseStrip(nid, cb.checked);
+                        _markDirty();
+                        if (_selNodeId === nid && _selNodeIds.size === 1) _openProps(nid);
+                    }
+                }
+                return;
+            }
+            // Pause Gate Continue / Stop buttons
+            const gateBtn = e.target.closest('[data-gate-action]');
+            if (gateBtn) {
+                e.stopPropagation();
+                _sendGateDecision(gateBtn.dataset.gateNode, gateBtn.dataset.gateRun, gateBtn.dataset.gateAction, gateBtn);
+                return;
+            }
             // Node body → select, or complete a trigger connection
             const nodeEl = e.target.closest('.at-node');
             if (nodeEl) {
@@ -6300,6 +6751,11 @@
         // Node header drag or Plate resizing
         _e.canvasInner.addEventListener('mousedown', function (e) {
             if (e.button !== 0) return;
+
+            if (e.target.closest('.at-pause-quick-toggle, .at-pause-gate-bar, .at-node-result-expand, .at-preview-bar, [data-toggle-fullres], [data-toggle-inline3d]')) {
+                e.stopPropagation();
+                return;
+            }
 
             // Plate interactive resizer handle
             const resizer = e.target.closest('[data-resize-plate]');
