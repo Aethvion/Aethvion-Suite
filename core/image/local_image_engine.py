@@ -5,8 +5,10 @@ using PyTorch and HuggingFace Diffusers on NVIDIA CUDA hardware.
 """
 
 import gc
+import importlib.util
 import io
 import os
+import sys
 import time
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
@@ -18,6 +20,14 @@ logger = get_logger(__name__)
 
 # Check CUDA device
 _DEVICE = "cuda"
+
+
+def _runtime_package_status() -> Dict[str, bool]:
+    """Return install flags for local diffusion runtime packages without importing them."""
+    return {
+        pkg: importlib.util.find_spec(pkg) is not None
+        for pkg in ("diffusers", "accelerate", "sentencepiece")
+    }
 
 
 class LocalDiffusersEngine:
@@ -41,7 +51,10 @@ class LocalDiffusersEngine:
         return self._current_model_path
 
     def get_status(self) -> Dict[str, Any]:
-        """Return real-time GPU and VRAM utilization status."""
+        """Return real-time GPU, runtime package, and VRAM utilization status."""
+        pkg_status = _runtime_package_status()
+        missing = [pkg for pkg, ok in pkg_status.items() if not ok]
+        deps_ok = pkg_status["diffusers"] and pkg_status["accelerate"]
         try:
             import torch
             cuda_avail = torch.cuda.is_available()
@@ -55,7 +68,12 @@ class LocalDiffusersEngine:
                 vram_total = round(torch.cuda.get_device_properties(0).total_memory / (1024 ** 3), 1)
 
             return {
-                "installed": True,
+                "installed": bool(deps_ok),
+                "diffusers_installed": pkg_status["diffusers"],
+                "accelerate_installed": pkg_status["accelerate"],
+                "sentencepiece_installed": pkg_status["sentencepiece"],
+                "missing_packages": missing,
+                "torch_version": torch.__version__,
                 "cuda_available": cuda_avail,
                 "gpu_name": gpu_name,
                 "vram_allocated_gb": vram_alloc,
@@ -66,6 +84,11 @@ class LocalDiffusersEngine:
         except Exception as e:
             return {
                 "installed": False,
+                "diffusers_installed": pkg_status["diffusers"],
+                "accelerate_installed": pkg_status["accelerate"],
+                "sentencepiece_installed": pkg_status["sentencepiece"],
+                "missing_packages": missing,
+                "torch_version": None,
                 "error": str(e)
             }
 
@@ -124,18 +147,42 @@ class LocalDiffusersEngine:
             logger.info(f"[ImageEngine] Checkpoint {checkpoint_path.name} already loaded in VRAM.")
             return
 
+        model_type = self._detect_model_type(checkpoint_path)
+        pkg_status = _runtime_package_status()
+        needed = ["diffusers", "accelerate"]
+        if model_type in ("flux_kontext", "flux"):
+            needed.append("sentencepiece")
+        missing = [pkg for pkg in needed if not pkg_status.get(pkg, False)]
+        if missing:
+            raise RuntimeError(
+                f"Missing required local image package(s) in {sys.executable}: {', '.join(missing)}. "
+                f"Install with: {sys.executable} -m pip install {' '.join(missing)}"
+            )
+
+        try:
+            import torch
+        except ImportError as exc:
+            raise RuntimeError(
+                f"PyTorch is not installed in {sys.executable}. "
+                f"Install CUDA PyTorch with: {sys.executable} -m pip install torch --index-url https://download.pytorch.org/whl/cu126"
+            ) from exc
+
+        if not torch.cuda.is_available():
+            raise RuntimeError(
+                f"CUDA GPU is not available in PyTorch {torch.__version__} ({sys.executable}). "
+                "Local GPU diffusion requires a CUDA build of PyTorch. Reinstall with: "
+                f"{sys.executable} -m pip install --force-reinstall --no-deps torch --index-url https://download.pytorch.org/whl/cu126"
+            )
+
         # Unload previous model
         self.unload()
 
-        import torch
         from diffusers import (
             StableDiffusionPipeline,
             StableDiffusionXLPipeline,
             DPMSolverMultistepScheduler,
             EulerDiscreteScheduler
         )
-
-        model_type = self._detect_model_type(checkpoint_path)
         if model_type in ("flux_kontext", "flux"):
             try:
                 from core.interfaces.dashboard import three_d_routes  # noqa: PLC0415

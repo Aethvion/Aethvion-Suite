@@ -443,3 +443,34 @@ def test_output_preview_image_and_mesh_passthrough(isolated_env):
     assert nodes_by_id["pause_review"]["properties"]["enabled"] is False
     assert nodes_by_id["out_trellis_mesh"]["type"] == "output.preview"
     assert nodes_by_id["out_hunyuan_mesh"]["type"] == "output.preview"
+
+
+def test_local_engine_reports_missing_packages_and_cuda_errors(isolated_env, monkeypatch):
+    import importlib.util
+    import torch
+
+    kontext_dir = _make_diffusers_dir(photo_routes.LOCAL_MODELS_IMAGE, "flux-kontext-dev-fp8")
+    engine = LocalDiffusersEngine()
+    real_find_spec = importlib.util.find_spec
+
+    # 1) Missing diffusers -> get_status() flags installed=False & load_model() raises actionable RuntimeError
+    def fake_find_spec_missing(name, package=None):
+        if name in ("diffusers", "sentencepiece"):
+            return None
+        return real_find_spec(name, package) if name not in ("diffusers", "sentencepiece") else None
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec_missing)
+    status = engine.get_status()
+    assert status["installed"] is False
+    assert status["diffusers_installed"] is False
+    assert "diffusers" in status["missing_packages"]
+    assert "sentencepiece" in status["missing_packages"]
+
+    with pytest.raises(RuntimeError, match=r"Missing required local image package\(s\).*diffusers.*pip install"):
+        engine.load_model(kontext_dir)
+
+    # 2) Packages installed, CUDA unavailable -> load_model() raises actionable CUDA RuntimeError
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, package=None: object())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with pytest.raises(RuntimeError, match=r"CUDA GPU is not available.*cu126"):
+        engine.load_model(kontext_dir)

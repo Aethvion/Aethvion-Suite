@@ -485,8 +485,9 @@ async def generate_image(req: ImageGenerationRequest):
                 except Exception as e:
                     logger.warning(f"Failed to decode mask_image: {e}")
 
-            # Execute generation directly on the RTX 4090
-            raw_images = local_image_engine.generate(
+            # Execute generation off the event loop so long GPU runs stay responsive
+            raw_images = await asyncio.to_thread(
+                local_image_engine.generate,
                 checkpoint_path=local_ckpt,
                 prompt=req.prompt,
                 negative_prompt=req.negative_prompt,
