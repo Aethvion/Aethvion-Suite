@@ -1,0 +1,104 @@
+{
+  "type": "mesh.game_ready",
+  "label": "Game-Ready Profile Export",
+  "category": "Models",
+  "icon": "fa-gamepad",
+  "color": "#34d399",
+  "description": "Normalize scale & pivot, validate/decimate triangle budgets, generate LODs, resize & channel-pack PBR maps (Unity URP MetallicSmoothness, Unreal ORM + DirectX Normals, Godot GLTF), and export .glb / .fbx.",
+  "inputs": [
+    {
+      "name": "mesh",
+      "label": "Mesh",
+      "description": "Input 3D .glb asset."
+    },
+    {
+      "name": "profile",
+      "label": "Profile Override",
+      "description": "Optional profile ID overriding the node selection."
+    }
+  ],
+  "outputs": [
+    {
+      "name": "mesh",
+      "label": "Game-Ready Mesh",
+      "description": "Primary LOD0 .glb asset configured for the selected engine."
+    },
+    {
+      "name": "fbx",
+      "label": "FBX Asset",
+      "description": "Engine-scaled .fbx export (when Blender is available and Export FBX is enabled)."
+    },
+    {
+      "name": "lods",
+      "label": "LOD Assets",
+      "description": "List of generated LOD .glb asset references."
+    },
+    {
+      "name": "textures",
+      "label": "Packed PBR Maps",
+      "description": "Channel-packed PBR PNG texture assets (Albedo, MetallicSmoothness/ORM, Normal)."
+    },
+    {
+      "name": "report",
+      "label": "Compliance Report",
+      "description": "Profile verification report (triangle budget, UVs, textures, bones, warnings)."
+    },
+    {
+      "name": "passed",
+      "label": "Budget Passed",
+      "description": "True when the exported mesh meets the profile's budget & texture rules."
+    },
+    {
+      "name": "error",
+      "label": "Error",
+      "description": "Error message if processing failed."
+    }
+  ],
+  "properties": [
+    {
+      "key": "profile",
+      "label": "Game Asset Profile",
+      "type": "select",
+      "default": "unity_urp_character",
+      "options": [
+        "unity_urp_character",
+        "unity_urp_prop",
+        "unreal_5_hero",
+        "godot_4_standard",
+        "mobile_lowpoly"
+      ]
+    },
+    {
+      "key": "generate_lods",
+      "label": "Generate LODs (Blender)",
+      "type": "toggle",
+      "default": false
+    },
+    {
+      "key": "export_fbx",
+      "label": "Export .FBX (Blender)",
+      "type": "toggle",
+      "default": false
+    },
+    {
+      "key": "pack_textures",
+      "label": "Pack Engine PBR Maps",
+      "type": "toggle",
+      "default": true
+    },
+    {
+      "key": "name",
+      "label": "Asset Name",
+      "type": "text",
+      "default": "",
+      "placeholder": "(blank = auto)"
+    },
+    {
+      "key": "tags",
+      "label": "Tags",
+      "type": "text",
+      "default": "game-ready",
+      "placeholder": "game-ready"
+    }
+  ]
+}

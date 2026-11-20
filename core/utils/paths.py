@@ -18,6 +18,7 @@ SUGGESTED_API_MODELS    = _CORE_CONFIG / "suggested_apimodels.json" # Legacy
 SUGGESTED_LOCAL_MODELS  = _CORE_CONFIG / "suggested_localmodels.json"
 SUGGESTED_AUDIO_MODELS  = _CORE_CONFIG / "suggested_localaudiomodels.json"
 SUGGESTED_IMAGE_MODELS  = _CORE_CONFIG / "suggested_localimagemodels.json"
+GAME_ASSET_PROFILES     = _CORE_CONFIG / "game_asset_profiles.json"
 
 # Local model storage (user-downloaded weights, separate from app data)
 LOCAL_MODELS       = _PROJECT / "localmodels"

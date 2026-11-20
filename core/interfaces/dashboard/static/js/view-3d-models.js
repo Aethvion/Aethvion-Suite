@@ -15,6 +15,7 @@
             this.checkInstallStatus('trellis-2');
             this.checkInstallStatus('hunyuan3d');
             this.checkInstallStatus('triposr');
+            this.checkInstallStatus('unirig');
         },
 
         initHardwareProfile() {
@@ -46,6 +47,10 @@
             if (tripoBadge) {
                 tripoBadge.innerHTML = window.HardwareProfile.renderBadge({ id: 'triposr', type: '3d', req_vram_gb: 6 });
             }
+            const urBadge = document.getElementById('unirig-compat-badge');
+            if (urBadge) {
+                urBadge.innerHTML = window.HardwareProfile.renderBadge({ id: 'unirig', type: '3d', req_vram_gb: 12 });
+            }
         },
 
         bindEvents() {
@@ -60,7 +65,7 @@
             }
 
             // Bind for all 3D models
-            [{id: 'trellis-2', mid: 'trellis2'}, {id: 'hunyuan3d', mid: 'hunyuan3d'}, {id: 'triposr', mid: 'triposr'}].forEach(m => {
+            [{id: 'trellis-2', mid: 'trellis2'}, {id: 'hunyuan3d', mid: 'hunyuan3d'}, {id: 'triposr', mid: 'triposr'}, {id: 'unirig', mid: 'unirig'}].forEach(m => {
                 const btnInstall = document.getElementById(`btn-install-full-${m.mid}`);
                 const btnRun = document.getElementById(`btn-run-${m.mid}`);
                 const btnFix = document.getElementById(`btn-fix-${m.mid}`);
@@ -79,7 +84,8 @@
             const models = [
                 { id: 'trellis-2', name: 'trellis 2 trellis2 pbr', card: document.getElementById('btn-run-trellis2')?.closest('.hub-provider-section') },
                 { id: 'hunyuan3d', name: 'hunyuan3d hunyuan 2.1 pbr tencent', card: document.getElementById('btn-run-hunyuan3d')?.closest('.hub-provider-section') },
-                { id: 'triposr', name: 'triposr', card: document.getElementById('btn-run-triposr')?.closest('.hub-provider-section') }
+                { id: 'triposr', name: 'triposr', card: document.getElementById('btn-run-triposr')?.closest('.hub-provider-section') },
+                { id: 'unirig', name: 'unirig rigging skeleton skinning', card: document.getElementById('btn-run-unirig')?.closest('.hub-provider-section') }
             ];
 
             models.forEach(m => {
@@ -470,6 +476,7 @@
                 this.checkInstallStatus('trellis-2');
                 this.checkInstallStatus('hunyuan3d');
                 this.checkInstallStatus('triposr');
+                this.checkInstallStatus('unirig');
                 this.updateStatus();
                 if (icon) icon.classList.remove('fa-spin');
                 window.showToast('3D Models refreshed.', 'success');

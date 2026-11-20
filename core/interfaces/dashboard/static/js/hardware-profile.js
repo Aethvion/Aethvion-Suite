@@ -60,9 +60,20 @@ const HardwareProfile = (() => {
         const cuda = !!_specs.cuda_available;
         const type = (modelInfo.type || 'text').toLowerCase();
 
-        // 1. 3D Models (e.g. Trellis 2, TripoSR)
+        // 1. 3D Models (e.g. Trellis 2, Hunyuan3D, UniRig, TripoSR)
         if (type === '3d') {
-            const isTrellis = String(modelInfo.id || modelInfo.name || '').toLowerCase().includes('trellis');
+            const nameLower = String(modelInfo.id || modelInfo.name || '').toLowerCase();
+            const isTrellis = nameLower.includes('trellis');
+            const isUnirig = nameLower.includes('unirig');
+            if (isUnirig) {
+                if (cuda && vram >= 10.0) {
+                    return { status: 'gpu', label: 'Runs on GPU', badgeClass: 'compat-great', icon: 'fa-bolt', runnable: true, hint: `Optimal AI auto-rigging speed on ${specsGpuName()}` };
+                } else if (ram >= 16.0) {
+                    return { status: 'partial', label: 'CPU Offload', badgeClass: 'compat-good', icon: 'fa-microchip', runnable: true, hint: `May offload on ${vram}GB VRAM + ${ram}GB RAM` };
+                } else {
+                    return { status: 'heavy', label: 'Requires 12GB GPU', badgeClass: 'compat-heavy', icon: 'fa-triangle-exclamation', runnable: false, hint: `UniRig recommends ~12GB VRAM (Found: ${vram}GB)` };
+                }
+            }
             if (isTrellis) {
                 if (cuda && vram >= 11.5) {
                     return { status: 'gpu', label: 'Runs on GPU', badgeClass: 'compat-great', icon: 'fa-bolt', runnable: true, hint: `Optimal speed on your ${vram}GB ${specsGpuName()}` };

@@ -738,3 +738,109 @@ def quality_verify(node: dict, inputs: dict[str, Any], ctx) -> dict[str, Any]:
                      "feedback": feedback, "reviewer": model_id},
         "error":    "",
     }
+
+
+# mesh.game_ready — engine preset normalization, budget/LOD/FBX export & PBR packing
+
+def mesh_game_ready(node: dict, inputs: dict[str, Any], ctx) -> dict[str, Any]:
+    from core.assets import store, values           # noqa: PLC0415
+    from core.threed.game_profiles import (       # noqa: PLC0415
+        get_profile,
+        process_game_ready_asset,
+    )
+
+    ports = ("mesh", "fbx", "lods", "textures", "report", "passed")
+    mesh_val = require_input(ctx, node, inputs, "mesh", "mesh", ports)
+    if mesh_val is None:
+        return {**{k: None for k in ports}, "error": "No mesh connected."}
+
+    p = node.get("properties", {})
+    path = values.local_path(mesh_val) or str(p.get("path", "") or "").strip()
+    if not path or not Path(path).is_file():
+        return fail(ctx, node, "No valid mesh file found for game-ready processing.", ports)
+
+    profile_id = _text_in(inputs, p, "profile", "profile") or "unity_urp_character"
+    if get_profile(profile_id) is None:
+        return fail(ctx, node, f"Unknown game asset profile: {profile_id!r}", ports)
+
+    generate_lods = p.get("generate_lods", False) is True
+    export_fbx = p.get("export_fbx", False) is True
+    pack_textures = p.get("pack_textures", True) is not False
+
+    stem = str(p.get("name", "") or Path(path).stem).strip() or "asset"
+    raw_bytes = Path(path).read_bytes()
+    try:
+        res = process_game_ready_asset(
+            raw_bytes,
+            profile_id,
+            asset_name=stem,
+            generate_lods=generate_lods,
+            export_fbx=export_fbx,
+            pack_textures=pack_textures,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return fail(ctx, node, f"Game-ready profile export failed: {exc}", ports)
+
+    parent = values.asset_id_of(mesh_val)
+    base_tags = _tags(p.get("tags") or "game-ready")
+    report = res["report"]
+    tags_all = sorted(set(base_tags + [profile_id]))
+
+    lod_refs: list[dict[str, Any]] = []
+    primary_ref: Optional[dict[str, Any]] = None
+    for idx, (label, lod_bytes) in enumerate(res["lods"]):
+        rec = store.create_from_bytes(
+            lod_bytes,
+            ext="glb",
+            kind="mesh",
+            name=f"{stem}_{profile_id}" if idx == 0 else f"{stem}_{profile_id}_{label}",
+            source=ctx.asset_source(node),
+            parents=[parent] if parent else [],
+            tags=tags_all + [label.lower()],
+            meta={"lod": label, "report": report} if idx == 0 else {"lod": label},
+        )
+        ref = store.asset_ref(rec)
+        lod_refs.append(ref)
+        if idx == 0:
+            primary_ref = ref
+
+    fbx_ref = None
+    if res["fbx_bytes"] and primary_ref is not None:
+        f_rec = store.create_from_bytes(
+            res["fbx_bytes"],
+            ext="fbx",
+            kind="mesh",
+            name=f"{stem}_{profile_id}",
+            source=ctx.asset_source(node),
+            parents=[primary_ref["id"]],
+            tags=tags_all + ["fbx"],
+        )
+        fbx_ref = store.asset_ref(f_rec)
+
+    tex_refs: list[dict[str, Any]] = []
+    if primary_ref is not None:
+        for tex_name, tex_bytes in res["packed_textures"]:
+            t_rec = store.create_from_bytes(
+                tex_bytes,
+                ext="png",
+                kind="image",
+                name=f"{stem}_{Path(tex_name).stem}",
+                source=ctx.asset_source(node),
+                parents=[primary_ref["id"]],
+                tags=tags_all + ["pbr-texture"],
+            )
+            tex_refs.append(store.asset_ref(t_rec))
+
+    ctx._info(
+        f"    Profile '{profile_id}': {report['triangles']:,} tris, "
+        f"{len(lod_refs)} LOD(s), {len(tex_refs)} PBR map(s)"
+    )
+    return {
+        "mesh": primary_ref,
+        "fbx": fbx_ref,
+        "lods": lod_refs,
+        "textures": tex_refs,
+        "report": report,
+        "passed": bool(report["passed"]),
+        "error": "",
+    }

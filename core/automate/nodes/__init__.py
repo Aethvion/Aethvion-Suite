@@ -97,6 +97,7 @@ _REGISTRY: dict[str, Callable] = {
     "model3d.hunyuan":   models.model3d_hunyuan,
     "model3d.texture":   models.model3d_texture,
     "model3d.trellis":   models.model3d_trellis,
+    "mesh.game_ready":   models.mesh_game_ready,
     "mesh.inspect":      models.mesh_inspect,
     "mesh.normalize":    models.mesh_normalize,
     "quality.verify":    models.quality_verify,

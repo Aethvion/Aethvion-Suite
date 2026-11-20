@@ -298,6 +298,88 @@
     <!-- Local Catalogue -->
     <section class="hub-provider-section">
         <div class="hub-provider-hd">
+            <div class="hub-provider-dot" style="--brand-color: #22d3ee;"></div>
+            <h2 class="hub-provider-name">VAST AI: UniRig (AI Auto-Rigging &amp; Skinning)</h2>
+        </div>
+
+        <div class="hub-grid" style="grid-template-columns: 1fr;">
+            <div class="hub-card" style="padding: 2rem;">
+                <div style="display:grid; grid-template-columns: 280px 1fr; gap: 2.5rem;">
+                    <div style="background: rgba(0,0,0,0.3); border-radius: 16px; display:flex; flex-direction:column; align-items:center; justify-content:center; border:1px solid var(--hub-card-border);">
+                         <i class="fas fa-person-running" style="font-size: 6rem; color: #22d3ee; opacity: 0.85; filter: drop-shadow(0 0 20px rgba(34, 211, 238, 0.3));"></i>
+                         <div style="margin-top: 1.5rem; display:flex; gap:0.5rem;">
+                             <span class="hub-tag" style="background:#22d3ee; color:#000;">AUTO-RIG</span>
+                             <span class="hub-tag">SKELETON + SKINNING</span>
+                         </div>
+                    </div>
+
+                    <div style="display:flex; flex-direction:column; gap:1.25rem;">
+                        <div class="hub-model-info">
+                            <div style="display:flex; justify-content:space-between; align-items:center;">
+                                <h3 style="font-size: 1.8rem; margin:0;">UniRig</h3>
+                                <div style="display:flex; align-items:center; gap:0.5rem;">
+                                    <span id="unirig-compat-badge"></span>
+                                    <div id="unirig-health-badge" class="hub-status-badge" style="border-color: rgba(255,255,255,0.1); color: var(--text-tertiary); font-size: 0.75rem; padding: 0.4rem 0.8rem;">
+                                        <i class="fas fa-power-off"></i> Model Service is Offline
+                                    </div>
+                                </div>
+                            </div>
+                            <p style="font-size: 1rem; color: var(--text-secondary);">Template-free autoregressive AI skeleton &amp; skin-weight generator for humanoids, stylized characters, creatures, and props. Powers the UniRig engine in Workspace &gt; Rigging &amp; Anim.</p>
+                        </div>
+
+                        <div class="hub-tags">
+                            <span class="hub-tag"><i class="fas fa-memory"></i> 12GB VRAM REQ</span>
+                            <span class="hub-tag"><i class="fas fa-bolt"></i> ~5-15s RIGGING</span>
+                            <span class="hub-tag"><i class="fas fa-file-export"></i> SKELETON + WEIGHTS .GLB</span>
+                        </div>
+
+                        <div id="unirig-setup-actions" style="display:flex; flex-direction:column; gap:0.75rem; margin-top: auto;">
+                            <button id="btn-install-full-unirig" class="hub-action-btn" style="display:none; width:100%; background:#fb923c; color:black; height: 50px; font-weight: 800; border:none; box-shadow: 0 4px 15px rgba(251, 146, 60, 0.25);">
+                                <i class="fas fa-hammer"></i> Install UniRig + Weights
+                            </button>
+                            <button id="btn-run-unirig" class="hub-action-btn" style="display:none; width:100%; background:#22d3ee; color:black; height: 50px; font-weight: 800; border:none; box-shadow: 0 4px 15px rgba(34, 211, 238, 0.3);">
+                                <i class="fas fa-play"></i> Launch UniRig
+                            </button>
+                            <div id="unirig-fix-container" style="display:none; text-align:center; border-top: 1px solid rgba(255,255,255,0.05); padding-top: 0.75rem; margin-top: 0.25rem;">
+                                <button id="btn-fix-unirig" class="hub-tag" style="background:rgba(255,255,255,0.05); border:1px solid rgba(255,255,255,0.1); color:var(--text-tertiary); cursor:pointer; font-size: 0.7rem; padding: 0.4rem 1rem; border-radius: 20px; transition: all 0.2s;">
+                                    <i class="fas fa-wrench" style="margin-right: 4px;"></i> Repair UniRig Installation
+                                </button>
+                            </div>
+                        </div>
+
+                        <div id="unirig-install-progress-container" style="display:none; margin-top: 1rem; background: rgba(0,0,0,0.3); padding: 1.25rem; border-radius: 12px; border: 1px solid rgba(255,255,255,0.05);">
+                            <div id="progress-engine-unirig" style="margin-bottom: 1.25rem;">
+                                <div style="display:flex; justify-content:space-between; margin-bottom: 6px; font-size:0.75rem;">
+                                    <span id="engine-text-unirig" style="color:var(--text-tertiary);">1. Environment &amp; Core Files</span>
+                                    <span id="engine-percent-unirig" style="color:#22d3ee; font-weight: 700;">0%</span>
+                                </div>
+                                <div class="model-dl-bar-wrap"><div id="engine-bar-unirig" class="model-dl-bar" style="width:0%; background:#22d3ee; height: 6px;"></div></div>
+                            </div>
+                            <div id="progress-weights-unirig" style="opacity: 0.4; transition: opacity 0.3s ease;">
+                                <div style="display:flex; justify-content:space-between; margin-bottom: 6px; font-size:0.75rem;">
+                                    <span id="weights-text-unirig" style="color:var(--text-tertiary);">2. HuggingFace Model Weights</span>
+                                    <span id="weights-percent-unirig" style="color:#22d3ee; font-weight: 700;">0%</span>
+                                </div>
+                                <div class="model-dl-bar-wrap"><div id="weights-bar-unirig" class="model-dl-bar" style="width:0%; background:#22d3ee; height: 6px;"></div></div>
+                            </div>
+                        </div>
+
+                        <div id="unirig-install-log-container" style="display:none; background:#000; border:1px solid rgba(255,255,255,0.1); border-radius:8px; overflow:hidden;">
+                            <div style="background:rgba(255,255,255,0.05); padding:0.5rem 1rem; font-size:0.65rem; border-bottom:1px solid rgba(255,255,255,0.1); display:flex; align-items:center; gap:0.5rem;">
+                                <i class="fas fa-terminal" style="color:#22d3ee; font-size: 0.6rem;"></i>
+                                <span style="color:var(--text-tertiary); text-transform:uppercase; letter-spacing:1px; font-weight: 700;">System Logs</span>
+                            </div>
+                            <pre id="unirig-install-log" style="margin:0; padding:1rem; font-size:0.7rem; color:#4ade80; font-family:'Fira Code', monospace; max-height:150px; overflow-y:auto; white-space: pre-wrap; word-wrap: break-word; line-height: 1.4;"></pre>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Local Catalogue -->
+    <section class="hub-provider-section">
+        <div class="hub-provider-hd">
             <div class="hub-provider-dot" style="--brand-color: #fb923c;"></div>
             <h2 class="hub-provider-name">Foundation Models & Weight Brackets</h2>
         </div>

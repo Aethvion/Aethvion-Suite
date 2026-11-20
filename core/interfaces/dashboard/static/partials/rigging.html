@@ -1,0 +1,297 @@
+<div class="rg-workspace">
+    <!-- Left Panel: Source, Auto-Rig, Game-Ready Profile -->
+    <aside class="rg-controls">
+        <div class="rg-panel-hdr">
+            <h3><i class="fas fa-person-running"></i> Rigging &amp; Animation</h3>
+            <span class="rg-cap-pill" id="rg-cap-status">Built-in Ready</span>
+        </div>
+
+        <div class="rg-form">
+            <!-- 1. Mesh Input -->
+            <div class="rg-section">
+                <div class="rg-sec-title">
+                    <span>1. Character / Asset Mesh</span>
+                    <button type="button" class="rg-mini-btn" id="rg-refresh-assets" title="Refresh Asset Library meshes">
+                        <i class="fas fa-rotate"></i>
+                    </button>
+                </div>
+                <select id="rg-asset-select" class="rg-select">
+                    <option value="">Select a 3D mesh from Assets...</option>
+                </select>
+                <div class="rg-dropzone" id="rg-dropzone">
+                    <i class="fas fa-cloud-arrow-up"></i>
+                    <span id="rg-drop-label">Drop local .glb file or click to load</span>
+                    <input type="file" id="rg-file-input" hidden accept=".glb,.gltf">
+                </div>
+            </div>
+
+            <!-- 2. Auto-Rigging -->
+            <div class="rg-section">
+                <div class="rg-sec-title">
+                    <span>2. Auto-Rig &amp; Skeleton</span>
+                    <span id="rg-rig-badge" class="rg-badge muted">Unrigged</span>
+                </div>
+
+                <label class="rg-label">Rigging Engine</label>
+                <select id="rg-rig-engine" class="rg-select">
+                    <option value="humanoid_fast" selected>Humanoid Fast (Built-in, Instant)</option>
+                    <option value="blender_heat">Blender Automatic Weights</option>
+                    <option value="unirig">UniRig AI (Any Topology)</option>
+                </select>
+
+                <label class="rg-label">Bone Naming Convention</label>
+                <select id="rg-bone-naming" class="rg-select">
+                    <option value="unity_humanoid" selected>Unity Humanoid (Hips, LeftUpperArm...)</option>
+                    <option value="mixamo">Mixamo (mixamorig:Hips...)</option>
+                    <option value="unreal_mannequin">Unreal Mannequin (pelvis, spine_01...)</option>
+                </select>
+
+                <label class="rg-check">
+                    <input type="checkbox" id="rg-bake-clips" checked>
+                    <span>Bake test animations (Idle, Walk, Run, Jump, Wave)</span>
+                </label>
+
+                <div class="rg-btn-row">
+                    <button type="button" class="rg-btn-secondary" id="rg-toggle-landmarks">
+                        <i class="fas fa-crosshairs"></i> Joint Markers
+                    </button>
+                    <button type="button" class="rg-btn-secondary" id="rg-reset-landmarks" title="Re-estimate joint markers from mesh">
+                        <i class="fas fa-wand-magic"></i> Reset
+                    </button>
+                </div>
+
+                <label class="rg-check" id="rg-mirror-row" style="display:none;">
+                    <input type="checkbox" id="rg-mirror-x" checked>
+                    <span>Mirror X symmetry when moving markers</span>
+                </label>
+
+                <button type="button" class="rg-btn-primary" id="rg-autorig-btn" disabled>
+                    <i class="fas fa-bone"></i> Auto-Rig Model
+                </button>
+            </div>
+
+            <!-- 3. Game-Ready Profile & Engine Export -->
+            <div class="rg-section">
+                <div class="rg-sec-title">
+                    <span>3. Game-Ready Asset Profile</span>
+                    <button type="button" class="rg-mini-btn" id="rg-new-profile-btn" title="Create or manage custom profile">
+                        <i class="fas fa-plus"></i> Custom
+                    </button>
+                </div>
+
+                <select id="rg-profile-select" class="rg-select"></select>
+                <div class="rg-profile-specs" id="rg-profile-specs"></div>
+
+                <div class="rg-check-grid">
+                    <label class="rg-check">
+                        <input type="checkbox" id="rg-opt-lods">
+                        <span>Generate LODs</span>
+                    </label>
+                    <label class="rg-check">
+                        <input type="checkbox" id="rg-opt-fbx">
+                        <span>Export .FBX</span>
+                    </label>
+                    <label class="rg-check">
+                        <input type="checkbox" id="rg-opt-pack" checked>
+                        <span>Pack Engine PBR Maps</span>
+                    </label>
+                </div>
+
+                <button type="button" class="rg-btn-accent" id="rg-apply-profile-btn" disabled>
+                    <i class="fas fa-gamepad"></i> Apply Profile &amp; Export
+                </button>
+
+                <div id="rg-export-results" class="rg-export-results" style="display:none;"></div>
+            </div>
+        </div>
+    </aside>
+
+    <!-- Center Panel: Interactive 3D Viewport + Animation Timeline -->
+    <main class="rg-center">
+        <div class="rg-viewport-wrap">
+            <div class="rg-loading" id="rg-loading" style="display:none;">
+                <div class="rg-spinner"></div>
+                <div id="rg-loading-text">Processing 3D Asset...</div>
+            </div>
+
+            <div class="rg-empty" id="rg-empty">
+                <i class="fas fa-person-running"></i>
+                <h4>Rigging &amp; Animation Studio</h4>
+                <p>Select a generated 3D character/mesh on the left or drop a <code>.glb</code> file to auto-rig, inspect bones, test animations, and export game-ready assets.</p>
+            </div>
+
+            <div id="rg-three-container" class="rg-three-container"></div>
+
+            <!-- Top Viewport Overlay HUD -->
+            <div class="rg-hud-top">
+                <div class="rg-chip-group">
+                    <button type="button" class="rg-chip active" data-rg-light="studio">STUDIO</button>
+                    <button type="button" class="rg-chip" data-rg-light="dramatic">DRAMATIC</button>
+                    <button type="button" class="rg-chip" data-rg-light="outdoor">OUTDOOR</button>
+                </div>
+
+                <div class="rg-chip-group">
+                    <button type="button" class="rg-chip active" id="rg-btn-skeleton" title="Toggle Skeleton Bone Overlay">
+                        <i class="fas fa-bone"></i> Skeleton
+                    </button>
+                    <button type="button" class="rg-chip" id="rg-btn-pose" title="Toggle Interactive Bone Rotation Gizmo">
+                        <i class="fas fa-arrows-spin"></i> Pose Gizmo
+                    </button>
+                    <button type="button" class="rg-chip" id="rg-btn-wire" title="Toggle Wireframe">
+                        <i class="fas fa-border-all"></i> Wire
+                    </button>
+                    <button type="button" class="rg-chip active" id="rg-btn-floor" title="Toggle Floor Grid">
+                        <i class="fas fa-table-cells"></i> Floor
+                    </button>
+                </div>
+
+                <div class="rg-chip-group rg-xray-box" title="Mesh Opacity (X-Ray through skin to see bones)">
+                    <span>X-Ray</span>
+                    <input type="range" id="rg-xray-slider" min="0.15" max="1" step="0.05" value="1">
+                </div>
+
+                <div class="rg-chip-group">
+                    <button type="button" class="rg-chip" id="rg-btn-reset-pose" title="Reset bones to rest bind pose">Reset Pose</button>
+                    <button type="button" class="rg-chip" id="rg-btn-reset-cam" title="Fit model in camera"><i class="fas fa-camera"></i></button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Bottom Animation Playback & Timeline Dock -->
+        <div class="rg-timeline">
+            <div class="rg-tl-controls">
+                <select id="rg-anim-select" class="rg-select rg-anim-select" disabled>
+                    <option value="">No Animations</option>
+                </select>
+                <button type="button" class="rg-tl-btn" id="rg-anim-play" disabled title="Play / Pause Animation">
+                    <i class="fas fa-play"></i>
+                </button>
+                <button type="button" class="rg-tl-btn" id="rg-anim-stop" disabled title="Stop &amp; Rewind">
+                    <i class="fas fa-stop"></i>
+                </button>
+                <label class="rg-check rg-tl-loop">
+                    <input type="checkbox" id="rg-anim-loop" checked>
+                    <span>Loop</span>
+                </label>
+                <select id="rg-anim-speed" class="rg-select rg-speed-select">
+                    <option value="0.25">0.25x</option>
+                    <option value="0.5">0.5x</option>
+                    <option value="1" selected>1.0x</option>
+                    <option value="1.5">1.5x</option>
+                    <option value="2">2.0x</option>
+                </select>
+            </div>
+            <div class="rg-tl-scrub-row">
+                <input type="range" id="rg-anim-scrub" class="rg-tl-scrubber" min="0" max="1" step="0.005" value="0" disabled>
+                <span id="rg-anim-time" class="rg-tl-time">0.00s / 0.00s</span>
+            </div>
+        </div>
+    </main>
+
+    <!-- Right Panel: Bone Hierarchy Tree, Bone Pose Sliders & Asset Telemetry -->
+    <aside class="rg-inspector">
+        <div class="rg-panel-hdr">
+            <h3><i class="fas fa-sitemap"></i> Skeleton &amp; Inspector</h3>
+            <span id="rg-bone-count" class="rg-badge muted">0 bones</span>
+        </div>
+
+        <div class="rg-search-wrap">
+            <i class="fas fa-search"></i>
+            <input type="text" id="rg-bone-search" placeholder="Filter bones...">
+        </div>
+
+        <div class="rg-bone-tree" id="rg-bone-tree">
+            <div class="rg-tree-empty">Load a rigged mesh or run Auto-Rig to inspect joints.</div>
+        </div>
+
+        <div class="rg-bone-pose" id="rg-bone-pose" style="display:none;">
+            <div class="rg-sec-title">
+                <span id="rg-selected-bone-name">Bone Pose</span>
+                <button type="button" class="rg-mini-btn" id="rg-reset-selected-bone">Reset</button>
+            </div>
+            <div class="rg-rot-row">
+                <label>Rot X</label>
+                <input type="range" id="rg-rot-x" min="-180" max="180" step="1" value="0">
+                <span id="rg-rot-x-val">0°</span>
+            </div>
+            <div class="rg-rot-row">
+                <label>Rot Y</label>
+                <input type="range" id="rg-rot-y" min="-180" max="180" step="1" value="0">
+                <span id="rg-rot-y-val">0°</span>
+            </div>
+            <div class="rg-rot-row">
+                <label>Rot Z</label>
+                <input type="range" id="rg-rot-z" min="-180" max="180" step="1" value="0">
+                <span id="rg-rot-z-val">0°</span>
+            </div>
+        </div>
+
+        <div class="rg-telemetry" id="rg-telemetry">
+            <div class="rg-sec-title"><span>Mesh &amp; Compliance</span></div>
+            <div class="rg-tel-grid" id="rg-tel-grid">
+                <div><span>Triangles</span><strong>—</strong></div>
+                <div><span>Vertices</span><strong>—</strong></div>
+                <div><span>UVs / Tex</span><strong>—</strong></div>
+                <div><span>Size (m)</span><strong>—</strong></div>
+            </div>
+            <a id="rg-download-current" class="rg-btn-secondary rg-dl-btn" style="display:none;" download>
+                <i class="fas fa-download"></i> Download Current .GLB
+            </a>
+        </div>
+    </aside>
+
+    <!-- Custom Game Asset Profile Modal -->
+    <div id="rg-profile-modal" class="rg-modal" style="display:none;">
+        <div class="rg-modal-dialog">
+            <div class="rg-modal-hdr">
+                <h4><i class="fas fa-gamepad"></i> Save Custom Game-Ready Profile</h4>
+                <button type="button" class="rg-mini-btn" id="rg-modal-close"><i class="fas fa-times"></i></button>
+            </div>
+            <div class="rg-modal-body">
+                <div class="rg-modal-grid">
+                    <div>
+                        <label class="rg-label">Profile Name</label>
+                        <input type="text" id="rg-cp-name" class="rg-input" placeholder="e.g. Unity URP Stylized Boss">
+                    </div>
+                    <div>
+                        <label class="rg-label">Target Engine</label>
+                        <select id="rg-cp-engine" class="rg-select">
+                            <option value="unity_urp">Unity URP</option>
+                            <option value="unreal5">Unreal Engine 5</option>
+                            <option value="godot4">Godot 4</option>
+                            <option value="mobile">Mobile / WebGL</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="rg-label">Max Triangles</label>
+                        <input type="number" id="rg-cp-tris" class="rg-input" value="45000" min="500" max="500000">
+                    </div>
+                    <div>
+                        <label class="rg-label">Target Height (m)</label>
+                        <input type="number" id="rg-cp-height" class="rg-input" value="1.8" min="0.1" max="20" step="0.05">
+                    </div>
+                    <div>
+                        <label class="rg-label">Texture Max Size</label>
+                        <select id="rg-cp-tex" class="rg-select">
+                            <option value="512">512 px</option>
+                            <option value="1024">1024 px</option>
+                            <option value="2048" selected>2048 px</option>
+                            <option value="4096">4096 px</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="rg-label">Normal Map Format</label>
+                        <select id="rg-cp-normal" class="rg-select">
+                            <option value="opengl">OpenGL (Unity / Godot / glTF)</option>
+                            <option value="directx">DirectX (Unreal)</option>
+                        </select>
+                    </div>
+                </div>
+            </div>
+            <div class="rg-modal-ftr">
+                <button type="button" class="rg-btn-secondary" id="rg-cp-cancel">Cancel</button>
+                <button type="button" class="rg-btn-primary" id="rg-cp-save">Save Profile</button>
+            </div>
+        </div>
+    </div>
+</div>

@@ -56,6 +56,7 @@
         'api-providers':    ['/static/js/view-api-providers.js'],
         '3d-models':        ['/static/js/hardware-profile.js', '/static/js/view-3d-models.js'],
         '3d-gen':           ['/static/js/particle-sphere.js', '/static/js/mode-3d-gen.js'],
+        'rigging':          ['/static/js/mode-rigging.js'],
         'voice-library':    ['/static/js/view-voice-library.js'],
         'connectors':       ['/static/js/view-connectors.js']
     };
@@ -79,7 +80,7 @@
             return new Promise((resolve, reject) => {
                 const script = document.createElement('script');
                 script.src = src + '?v=' + _initTs;
-                if (src.includes('mode-3d-gen.js')) script.type = 'module';
+                if (src.includes('mode-3d-gen.js') || src.includes('mode-rigging.js')) script.type = 'module';
                 script.onload = () => {
                     _loadedScripts.add(src);
                     resolve();

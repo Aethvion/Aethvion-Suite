@@ -33,8 +33,9 @@ _MODEL_DISPLAY_NAMES = {
     "trellis-2": "TRELLIS.2-4B",
     "hunyuan3d": "Hunyuan3D 2.1",
     "triposr": "TripoSR",
+    "unirig": "UniRig (AI Auto-Rigging)",
 }
-_HEAVY_3D_MODELS = {"trellis-2", "hunyuan3d"}
+_HEAVY_3D_MODELS = {"trellis-2", "hunyuan3d", "unirig"}
 _GPU_3D_LOCK = threading.Lock()
 
 
@@ -122,6 +123,8 @@ def _prepare_worker(model: str, worker_dir: Path) -> None:
             wanted = (templates / "hunyuan3d_server.py").read_text(encoding="utf-8")
         elif model == "trellis-2":
             wanted = (templates / "trellis2_server.py").read_text(encoding="utf-8")
+        elif model == "unirig":
+            wanted = (templates / "unirig_server.py").read_text(encoding="utf-8")
         else:
             wanted = ((templates / "tsr_server_template.py").read_text(encoding="utf-8")
                       .replace("{MODEL_NAME}", model.title()).replace("{MODEL_ID}", model))
@@ -720,6 +723,7 @@ async def get_3d_engine_status():
             "trellis-2": "ready",
             "hunyuan3d": "ready",
             "triposr": "ready",
+            "unirig": "ready",
         },
         "vram_available": "24GB",
     }
@@ -874,6 +878,8 @@ async def install_weights(model: str):
                 repo_id = "tencent/Hunyuan3D-2.1"
             elif model == "triposr":
                 repo_id = "stabilityai/TripoSR"
+            elif model == "unirig":
+                repo_id = "VAST-AI/UniRig"
             else:
                 repo_id = "unknown"
 
@@ -1449,6 +1455,64 @@ async def install_3d_model(model: str):
 
                 yield _sse("Generating Hunyuan3D 2.1 FastAPI microservice hook (run_server.py)...")
                 run_script.write_text((Path(__file__).parent / "templates" / "hunyuan3d_server.py").read_text(encoding="utf-8"), encoding="utf-8")
+                install_file.write_text(f"Installed {datetime.now().isoformat()}", encoding="utf-8")
+                yield f"data: {json.dumps({'done': True, 'success': True})}\n\n"
+                return
+
+            # UniRig AI Auto-Rigging install path (VAST-AI-Research/UniRig)
+            if model == "unirig":
+                yield _sse(f"Cloning VAST-AI-Research/UniRig into {repo_dir.relative_to(LOCAL_MODELS_3D)}...")
+                ur_rc: list[int] = []
+                async for chunk in _run_and_stream(
+                    ["git", "clone", "https://github.com/VAST-AI-Research/UniRig.git", str(repo_dir)],
+                    out_rc=ur_rc,
+                ):
+                    yield chunk
+                if not ur_rc or ur_rc[0] != 0 or not (repo_dir / "run.py").is_file():
+                    yield f"data: {json.dumps({'done': True, 'success': False, 'error': 'UniRig git clone failed or run.py missing'})}\n\n"
+                    return
+
+                yield _sse("Installing PyTorch 2.5.1 CUDA 12.4 + UniRig dependencies...")
+                unirig_reqs = [
+                    "torch==2.5.1", "torchvision==0.20.1", "torchaudio==2.5.1",
+                    "wheel", "fastapi", "uvicorn", "httpx",
+                    "huggingface-hub[cli]", "hf_transfer", "psutil",
+                    "transformers==4.51.3", "python-box", "einops", "omegaconf",
+                    "pytorch_lightning", "lightning", "addict", "timm",
+                    "fast-simplification", "trimesh", "pygltflib", "open3d",
+                    "spconv-cu124", "numpy<2.0", "scipy",
+                ]
+                ur_pip_rc: list[int] = []
+                async for chunk in _run_and_stream([
+                    str(pip_exe), "install", *unirig_reqs,
+                    "--index-url", "https://download.pytorch.org/whl/cu124",
+                    "--extra-index-url", "https://pypi.org/simple",
+                ], out_rc=ur_pip_rc):
+                    yield chunk
+                if not ur_pip_rc or ur_pip_rc[0] != 0:
+                    yield f"data: {json.dumps({'done': True, 'success': False, 'error': 'UniRig dependency installation failed'})}\n\n"
+                    return
+
+                yield _sse("Installing optional Blender Python module (bpy) if supported on Python 3.10...")
+                bpy_rc: list[int] = []
+                async for chunk in _run_and_stream([str(pip_exe), "install", "bpy"], out_rc=bpy_rc):
+                    yield chunk
+                if not bpy_rc or bpy_rc[0] != 0:
+                    yield _sse("Note: bpy wheel unavailable on this Python version; using installed Blender CLI / trimesh fallback when needed.")
+
+                ok, verify_log = await _verify_imports(
+                    py_exe, repo_dir,
+                    ["torch", "transformers", "trimesh", "einops"],
+                    ["spconv", "open3d", "bpy"],
+                )
+                for ln in verify_log.splitlines():
+                    yield _sse(ln)
+                if not ok:
+                    yield f"data: {json.dumps({'done': True, 'success': False, 'error': 'UniRig post-install import verification failed'})}\n\n"
+                    return
+
+                yield _sse("Generating UniRig FastAPI microservice hook (run_server.py)...")
+                run_script.write_text((Path(__file__).parent / "templates" / "unirig_server.py").read_text(encoding="utf-8"), encoding="utf-8")
                 install_file.write_text(f"Installed {datetime.now().isoformat()}", encoding="utf-8")
                 yield f"data: {json.dumps({'done': True, 'success': True})}\n\n"
                 return

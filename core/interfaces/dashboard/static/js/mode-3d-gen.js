@@ -15,6 +15,8 @@ import { ThreeDViewer } from './3d-viewer.js';
             currentMode: 'i23d', // 'i23d' or 't23d'
             generating: false,
             uploadedImage: null,
+            currentAsset: null,
+            gameProfiles: [],
             initialized: false,
             viewer: null
         },
@@ -31,6 +33,7 @@ import { ThreeDViewer } from './3d-viewer.js';
 
             this.bindEvents();
             this.initDropzone();
+            this.loadGameProfiles();
             this.loadHistory();
             this.state.initialized = true;
 
@@ -124,7 +127,128 @@ import { ThreeDViewer } from './3d-viewer.js';
                 const el = document.getElementById(id);
                 if (el) el.addEventListener('change', () => this.syncModelSettings());
             });
+            document.getElementById('tg-game-profile')?.addEventListener('change', (e) => {
+                this.applyGameProfileDefaults(e.target.value);
+            });
+            document.getElementById('tg-apply-profile-btn')?.addEventListener('click', () => {
+                this.applySelectedProfileToCurrent();
+            });
+            document.getElementById('tg-open-rigging-btn')?.addEventListener('click', () => {
+                this.openCurrentInRigging();
+            });
             this.syncModelSettings();
+        },
+
+        async loadGameProfiles() {
+            const sel = document.getElementById('tg-game-profile');
+            if (!sel) return;
+            try {
+                const res = await fetch('/api/rigging/profiles');
+                if (!res.ok) return;
+                const data = await res.json();
+                this.state.gameProfiles = data.profiles || [];
+                sel.innerHTML = '<option value="">Custom (Manual Settings)</option>';
+                this.state.gameProfiles.forEach(p => {
+                    const opt = document.createElement('option');
+                    opt.value = p.id;
+                    opt.textContent = p.name;
+                    sel.appendChild(opt);
+                });
+            } catch (e) {
+                console.warn('[Mode3DGen] Game profiles load failed:', e);
+            }
+        },
+
+        applyGameProfileDefaults(profileId) {
+            const hint = document.getElementById('tg-profile-hint');
+            const applyBtn = document.getElementById('tg-apply-profile-btn');
+            const prof = this.state.gameProfiles.find(p => p.id === profileId);
+            if (!prof) {
+                if (hint) hint.style.display = 'none';
+                if (applyBtn) applyBtn.disabled = !this.state.currentAsset;
+                return;
+            }
+            const gen = prof.generation_defaults || {};
+            const setVal = (id, v) => {
+                const el = document.getElementById(id);
+                if (el && v !== undefined && v !== null) el.value = String(v);
+            };
+            if (gen.model_3d) setVal('tg-model-select', gen.model_3d);
+            if (gen.resolution) setVal('tg-quality', gen.resolution);
+            if (gen.texture_size) setVal('tg-hy-tex-size', gen.texture_size);
+            if (gen.decimation_target) setVal('tg-hy-faces', gen.decimation_target);
+            if (gen.steps) setVal('tg-hy-steps', gen.steps);
+            const texChk = document.getElementById('tg-textured');
+            if (texChk) texChk.checked = true;
+            const pbrChk = document.getElementById('tg-pbr');
+            if (pbrChk) pbrChk.checked = true;
+            this.syncModelSettings();
+            if (hint) {
+                hint.textContent = `Target: ≤${Number(prof.max_triangles).toLocaleString()} tris · ${prof.texture_size}px · ${prof.pbr_packing}`;
+                hint.style.display = 'block';
+            }
+        },
+
+        async applySelectedProfileToCurrent() {
+            const asset = this.state.currentAsset;
+            if (!asset?.url) return;
+            const profileId = document.getElementById('tg-game-profile')?.value || 'unity_urp_character';
+            this.updateGenUI(true);
+            try {
+                const fetchRes = await fetch(asset.url);
+                if (!fetchRes.ok) throw new Error(`HTTP ${fetchRes.status}`);
+                const blob = await fetchRes.blob();
+                const b64 = await new Promise((resolve) => {
+                    const fr = new FileReader();
+                    fr.onload = () => resolve(fr.result);
+                    fr.readAsDataURL(blob);
+                });
+                const res = await fetch('/api/rigging/apply-profile', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        mesh_base64: b64,
+                        name: asset.name || 'asset',
+                        profile_id: profileId,
+                        pack_textures: true,
+                    }),
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || 'Apply profile failed');
+                window.showToast?.(`Applied profile '${profileId}' (${data.report?.triangles?.toLocaleString()} tris)!`, 'success');
+                if (data.asset) {
+                    this.showResult({
+                        id: data.asset.id,
+                        assetId: data.asset.id,
+                        name: data.asset.name,
+                        url: data.asset.url,
+                    });
+                }
+            } catch (e) {
+                window.showToast?.(`Apply profile failed: ${e.message}`, 'error');
+            } finally {
+                this.updateGenUI(false);
+            }
+        },
+
+        openCurrentInRigging() {
+            const asset = this.state.currentAsset;
+            if (!asset?.url) return;
+            const isLibraryId = typeof asset.id === 'string' && asset.id.startsWith('ast_');
+            const desc = {
+                assetId: asset.assetId || (isLibraryId ? asset.id : null),
+                url: asset.url,
+                name: asset.name || 'character',
+            };
+            window._pendingRiggingMesh = desc;
+            if (typeof window.switchMainTab === 'function') {
+                window.switchMainTab('rigging').then(() => {
+                    if (window.ModeRigging) {
+                        window._pendingRiggingMesh = null;
+                        window.ModeRigging.loadMeshFromDescriptor(desc);
+                    }
+                });
+            }
         },
 
         syncModelSettings() {
@@ -361,6 +485,11 @@ import { ThreeDViewer } from './3d-viewer.js';
             const canvasRoot = document.getElementById('tg-canvas-root');
             
             if (!asset || !asset.url) return;
+            this.state.currentAsset = asset;
+            const applyBtn = document.getElementById('tg-apply-profile-btn');
+            const rigBtn = document.getElementById('tg-open-rigging-btn');
+            if (applyBtn) applyBtn.disabled = false;
+            if (rigBtn) rigBtn.disabled = false;
             
             if (placeholder) placeholder.style.display = 'none';
             if (canvasRoot) canvasRoot.style.display = 'block';

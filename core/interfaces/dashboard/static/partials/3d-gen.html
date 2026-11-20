@@ -30,6 +30,14 @@
 
             <!-- Common Settings -->
             <div class="tg-group">
+                <label class="tg-label">Game-Ready Profile</label>
+                <select class="tg-select" id="tg-game-profile">
+                    <option value="">Custom (Manual Settings)</option>
+                </select>
+                <div id="tg-profile-hint" style="font-size:0.68rem; color:var(--text-tertiary); display:none;"></div>
+            </div>
+
+            <div class="tg-group">
                 <label class="tg-label">Primary Model</label>
                 <select class="tg-select" id="tg-model-select">
                     <option value="trellis-2" selected>TRELLIS.2-4B (Best Geometry + PBR)</option>
@@ -161,10 +169,16 @@
             </div>
         </div>
 
-        <div class="tg-gen-bar">
-            <button class="tg-btn-primary" id="tg-generate-btn">
+        <div class="tg-gen-bar" style="display:flex; gap:0.6rem; align-items:center;">
+            <button class="tg-btn-primary" id="tg-generate-btn" style="flex:1;">
                 <i class="fas fa-wand-magic-sparkles"></i>
                 GENERATE 3D ASSET
+            </button>
+            <button type="button" class="tg-btn-secondary" id="tg-apply-profile-btn" disabled title="Normalize, decimate, and pack PBR maps using selected Game-Ready Profile">
+                <i class="fas fa-gamepad"></i> Apply Profile
+            </button>
+            <button type="button" class="tg-btn-secondary" id="tg-open-rigging-btn" disabled title="Send current 3D model to Rigging &amp; Animation Studio">
+                <i class="fas fa-person-running"></i> Open in Rigging →
             </button>
         </div>
     </main>

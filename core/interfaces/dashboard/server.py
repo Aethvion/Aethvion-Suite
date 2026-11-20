@@ -48,6 +48,7 @@ def _import_remaining_routers():
         ("overlay_routes",                      "router",     "overlay_router"),
         ("schedule_routes",                     "router",     "schedule_router"),
         ("three_d_routes",                      "router",       "threed_router"),
+        ("rigging_routes",                      "router",       "rigging_router"),
         ("agent_workspace_routes",              "code_router",   "code_ws_router"),
         ("agent_workspace_routes",              "agents_router", "agent_ws_router"),
         ("notification_routes",                 "router",       "notification_router"),

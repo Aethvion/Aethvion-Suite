@@ -348,6 +348,33 @@
 
 .tg-asset-card:hover { border-color: var(--primary); }
 
+.tg-btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0.65rem 0.9rem;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid var(--border);
+    color: var(--text-primary);
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+}
+
+.tg-btn-secondary:hover:not(:disabled) {
+    border-color: var(--primary);
+    color: #fff;
+    background: rgba(34, 211, 238, 0.14);
+}
+
+.tg-btn-secondary:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+}
+
 .tg-asset-thumb {
     height: 120px;
     background: #000;
