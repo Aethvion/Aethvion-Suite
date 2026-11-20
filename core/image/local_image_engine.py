@@ -196,24 +196,47 @@ class LocalDiffusersEngine:
         try:
             if model_type == "flux_kontext":
                 try:
-                    from diffusers import FluxKontextPipeline  # noqa: PLC0415
+                    from diffusers import FluxKontextPipeline, FluxTransformer2DModel  # noqa: PLC0415
                 except ImportError as exc:
                     raise RuntimeError(
                         "FluxKontextPipeline is unavailable — upgrade diffusers>=0.34.0 and accelerate."
                     ) from exc
 
-                pipe = FluxKontextPipeline.from_pretrained(
-                    path_str,
-                    torch_dtype=torch.bfloat16,
-                )
-                try:
-                    if hasattr(pipe, "transformer") and hasattr(pipe.transformer, "enable_layerwise_casting"):
-                        pipe.transformer.enable_layerwise_casting(
-                            storage_dtype=torch.float8_e4m3fn,
-                            compute_dtype=torch.bfloat16,
-                        )
-                except Exception as cast_exc:  # noqa: BLE001
-                    logger.debug(f"[ImageEngine] Layerwise FP8 casting skipped: {cast_exc}")
+                # Quantize the 12B transformer to FP8 on CPU before loading T5/CLIP/VAE to keep peak RAM low
+                transformer = None
+                if (checkpoint_path / "transformer").is_dir():
+                    transformer = FluxTransformer2DModel.from_pretrained(
+                        path_str,
+                        subfolder="transformer",
+                        torch_dtype=torch.bfloat16,
+                    )
+                    try:
+                        if hasattr(transformer, "enable_layerwise_casting"):
+                            transformer.enable_layerwise_casting(
+                                storage_dtype=torch.float8_e4m3fn,
+                                compute_dtype=torch.bfloat16,
+                            )
+                    except Exception as cast_exc:  # noqa: BLE001
+                        logger.debug(f"[ImageEngine] Layerwise FP8 casting skipped: {cast_exc}")
+                    gc.collect()
+                    pipe = FluxKontextPipeline.from_pretrained(
+                        path_str,
+                        transformer=transformer,
+                        torch_dtype=torch.bfloat16,
+                    )
+                else:
+                    pipe = FluxKontextPipeline.from_pretrained(
+                        path_str,
+                        torch_dtype=torch.bfloat16,
+                    )
+                    try:
+                        if hasattr(pipe, "transformer") and hasattr(pipe.transformer, "enable_layerwise_casting"):
+                            pipe.transformer.enable_layerwise_casting(
+                                storage_dtype=torch.float8_e4m3fn,
+                                compute_dtype=torch.bfloat16,
+                            )
+                    except Exception as cast_exc:  # noqa: BLE001
+                        logger.debug(f"[ImageEngine] Layerwise FP8 casting skipped: {cast_exc}")
 
                 if hasattr(pipe, "enable_model_cpu_offload"):
                     pipe.enable_model_cpu_offload()

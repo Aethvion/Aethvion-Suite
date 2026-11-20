@@ -97,7 +97,7 @@ def test_flux_kontext_catalog_and_diffusers_detection(isolated_env):
     assert "flux-kontext-dev-fp8" in by_id
     kx = by_id["flux-kontext-dev-fp8"]
     assert kx["format"] == "diffusers"
-    assert kx["hf_repo"] == "AlekseyCalvin/Flux_Kontext_Dev_fp8_scaled_diffusers"
+    assert kx["hf_repo"] == "unsloth/FLUX.1-Kontext-dev"
     assert float(kx["recommended_cfg"]) == 2.5
 
     # Missing -> False
@@ -474,3 +474,30 @@ def test_local_engine_reports_missing_packages_and_cuda_errors(isolated_env, mon
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(RuntimeError, match=r"CUDA GPU is not available.*cu126"):
         engine.load_model(kontext_dir)
+
+
+def test_filter_diffusers_repo_files_skips_redundant_root_checkpoints():
+    from types import SimpleNamespace
+
+    siblings = [
+        SimpleNamespace(rfilename="model_index.json", size=500),
+        SimpleNamespace(rfilename="flux1-kontext-dev.safetensors", size=23_800_000_000),
+        SimpleNamespace(rfilename="ae.safetensors", size=340_000_000),
+        SimpleNamespace(rfilename="teaser.png", size=1_000_000),
+        SimpleNamespace(rfilename=".gitattributes", size=100),
+        SimpleNamespace(rfilename="transformer/config.json", size=400),
+        SimpleNamespace(rfilename="transformer/diffusion_pytorch_model-00001-of-00003.safetensors", size=9_980_000_000),
+        SimpleNamespace(rfilename="vae/diffusion_pytorch_model.safetensors", size=170_000_000),
+        SimpleNamespace(rfilename="text_encoder/model.safetensors", size=250_000_000),
+    ]
+    filtered = photo_routes._filter_diffusers_repo_files(siblings)
+    names = [rf for rf, _ in filtered]
+    assert "flux1-kontext-dev.safetensors" not in names
+    assert "ae.safetensors" not in names
+    assert "teaser.png" not in names
+    assert ".gitattributes" not in names
+    assert "transformer/config.json" in names
+    assert "transformer/diffusion_pytorch_model-00001-of-00003.safetensors" in names
+    assert "vae/diffusion_pytorch_model.safetensors" in names
+    assert "text_encoder/model.safetensors" in names
+    assert names[-1] == "model_index.json"

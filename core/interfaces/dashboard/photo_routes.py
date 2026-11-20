@@ -807,6 +807,37 @@ async def _download_worker(task_id: str, url: str, target_file: Path, total_size
         _DOWNLOAD_TASKS[task_id].update({"status": "error", "error": str(e)})
 
 
+def _filter_diffusers_repo_files(siblings: list[Any]) -> list[tuple[str, int]]:
+    """Select required Diffusers files and omit duplicate root single-file weights when subdirs exist."""
+    raw = []
+    has_component_subdirs = False
+    for sib in siblings or []:
+        rf = sib.get("rfilename", "") if isinstance(sib, dict) else getattr(sib, "rfilename", "")
+        sz = sib.get("size", 0) if isinstance(sib, dict) else getattr(sib, "size", 0)
+        if not rf:
+            continue
+        if rf.startswith(("transformer/", "unet/", "vae/")):
+            has_component_subdirs = True
+        raw.append((rf, int(sz or 0)))
+
+    kept = []
+    for rf, sz in raw:
+        low = rf.lower()
+        if (
+            rf.startswith("ExamplesLoRas/")
+            or rf == ".gitattributes"
+            or low.endswith((".png", ".jpg", ".jpeg", ".webp"))
+        ):
+            continue
+        if has_component_subdirs and "/" not in rf and low.endswith((".safetensors", ".ckpt", ".pt", ".bin")):
+            continue
+        kept.append((rf, sz))
+
+    # Keep model_index.json for last so partial downloads aren't treated as complete
+    kept.sort(key=lambda item: (1 if item[0] == "model_index.json" else 0, item[0]))
+    return kept
+
+
 async def _download_diffusers_repo_worker(task_id: str, hf_repo: str, target_dir: Path):
     """Download a multi-file Hugging Face Diffusers repository cleanly with resume support."""
     try:
@@ -826,20 +857,7 @@ async def _download_diffusers_repo_worker(task_id: str, hf_repo: str, target_dir
 
         def _list_repo_files():
             info = HfApi().model_info(hf_repo, files_metadata=True)
-            kept = []
-            for sib in info.siblings or []:
-                rf = sib.rfilename
-                if (
-                    not rf
-                    or rf.startswith("ExamplesLoRas/")
-                    or rf == ".gitattributes"
-                    or rf.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
-                ):
-                    continue
-                kept.append((rf, int(sib.size or 0)))
-            # Keep model_index.json for last so partial downloads aren't treated as complete
-            kept.sort(key=lambda item: (1 if item[0] == "model_index.json" else 0, item[0]))
-            return kept
+            return _filter_diffusers_repo_files(info.siblings or [])
 
         files = await asyncio.to_thread(_list_repo_files)
         if not files:
