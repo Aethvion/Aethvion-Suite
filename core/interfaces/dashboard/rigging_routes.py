@@ -21,15 +21,21 @@ from pydantic import BaseModel
 from core.assets import store
 from core.threed import (
     BONE_CONVENTIONS,
+    bake_vmd_into_glb,
+    build_custom_bone_specs,
     delete_custom_profile,
     estimate_humanoid_landmarks,
     find_blender_executable,
     get_profile,
     inspect_rig_glb,
     list_profiles,
+    parse_vmd,
     process_game_ready_asset,
+    recompute_skin_weights_glb,
+    retarget_vmd_to_skeleton,
     rig_humanoid_glb,
     save_custom_profile,
+    update_skin_weights_glb,
 )
 from core.threed.rigging_engine import build_bone_specs
 from core.utils import get_logger
@@ -51,9 +57,33 @@ class AutoRigRequest(MeshPayloadRequest):
     engine: str = "humanoid_fast"  # humanoid_fast | blender_heat | unirig
     bone_naming: str = "unity_humanoid"  # unity_humanoid | mixamo | unreal_mannequin
     landmarks: Optional[Dict[str, List[float]]] = None
+    custom_bones: Optional[List[Dict[str, Any]]] = None
+    weight_mode: str = "geodesic"  # geodesic | capsule
+    falloff: float = 4.0
+    auto_ground: bool = True
     bake_test_clips: bool = True
     export_fbx: bool = False
     smooth_iterations: int = 2
+    tags: Optional[List[str]] = None
+
+
+class AutoWeightsRequest(MeshPayloadRequest):
+    method: str = "geodesic"  # geodesic | capsule | smooth_only | blender_heat
+    smooth_iterations: int = 3
+    falloff: float = 4.0
+    tags: Optional[List[str]] = None
+
+
+class SaveWeightsRequest(MeshPayloadRequest):
+    primitives: List[Dict[str, Any]]
+    tags: Optional[List[str]] = None
+
+
+class LoadVmdRequest(MeshPayloadRequest):
+    vmd_base64: str
+    clip_name: Optional[str] = None
+    flip_z: bool = False
+    bake_into_glb: bool = False
     tags: Optional[List[str]] = None
 
 
@@ -117,11 +147,13 @@ def _load_mesh_input(req: MeshPayloadRequest) -> tuple[bytes, Optional[str], str
 
 def _blender_autorig_glb(
     glb_bytes: bytes,
-    landmarks: dict[str, list[float]],
+    landmarks: Optional[dict[str, list[float]]],
     *,
+    custom_bones: Optional[list[dict[str, Any]]] = None,
     bone_naming: str,
     bake_test_clips: bool,
     export_fbx: bool,
+    auto_ground: bool = True,
 ) -> tuple[bytes, Optional[bytes], dict[str, Any]]:
     blender_exe = find_blender_executable()
     if blender_exe is None:
@@ -129,7 +161,10 @@ def _blender_autorig_glb(
     if not _BLENDER_AUTORIG_SCRIPT.is_file():
         raise HTTPException(500, "Blender auto-rig script is missing.")
 
-    specs = build_bone_specs(landmarks, bone_naming=bone_naming)
+    if custom_bones:
+        specs = build_custom_bone_specs(custom_bones)
+    else:
+        specs = build_bone_specs(landmarks or {}, bone_naming=bone_naming)
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     with tempfile.TemporaryDirectory(prefix="aethvion_autorig_") as tmpdir:
         tmp = Path(tmpdir)
@@ -147,6 +182,7 @@ def _blender_autorig_glb(
                 "summary_path": str(sum_p),
                 "bones": specs,
                 "bake_test_clips": bool(bake_test_clips),
+                "auto_ground": bool(auto_ground),
             }),
             encoding="utf-8",
         )
@@ -263,16 +299,18 @@ async def autorig_mesh(req: AutoRigRequest):
             rigged_bytes = base64.b64decode(res["glb_base64"])
     elif engine == "blender_heat":
         landmarks = req.landmarks
-        if not landmarks:
+        if not landmarks and not req.custom_bones:
             est = await asyncio.to_thread(estimate_humanoid_landmarks, glb_bytes)
             landmarks = est["landmarks"]
         rigged_bytes, fbx_bytes, bsum = await asyncio.to_thread(
             _blender_autorig_glb,
             glb_bytes,
             landmarks,
+            custom_bones=req.custom_bones,
             bone_naming=bone_naming,
             bake_test_clips=req.bake_test_clips,
             export_fbx=req.export_fbx,
+            auto_ground=bool(req.auto_ground),
         )
         extra_meta.update(bsum)
     else:
@@ -280,9 +318,13 @@ async def autorig_mesh(req: AutoRigRequest):
             rig_humanoid_glb,
             glb_bytes,
             req.landmarks,
+            custom_bones=req.custom_bones,
             bone_naming=bone_naming,
             bake_test_clips=req.bake_test_clips,
             smooth_iterations=max(0, min(6, int(req.smooth_iterations or 2))),
+            weight_mode=str(req.weight_mode or "geodesic"),
+            falloff=float(req.falloff or 4.0),
+            auto_ground=bool(req.auto_ground),
         )
         extra_meta.update({"landmarks": rinfo["landmarks"]})
 
@@ -318,6 +360,177 @@ async def autorig_mesh(req: AutoRigRequest):
         "asset": ref,
         "fbx_asset": fbx_ref,
         **inspect_info,
+    }
+
+
+@router.post("/auto-weights")
+async def auto_weight_mesh(req: AutoWeightsRequest):
+    """Recompute or smooth skin weights on an already-rigged GLB without rebuilding skeleton."""
+    glb_bytes, parent_id, base_name = _load_mesh_input(req)
+    method = str(req.method or "geodesic").strip().lower()
+    stem = Path(base_name).stem or "character"
+    for suffix in ("_weighted", "_painted"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+
+    if method == "blender_heat":
+        insp = await asyncio.to_thread(inspect_rig_glb, glb_bytes)
+        if not insp.get("has_rig"):
+            raise HTTPException(400, "Target mesh must be rigged before computing Blender weights.")
+        bones_raw = insp["bones"]
+        name_by_idx = {int(b["index"]): b["name"] for b in bones_raw}
+        bone_specs_from_rig = [
+            {
+                "id": b["name"],
+                "canonical": b.get("canonical"),
+                "name": b["name"],
+                "parent": name_by_idx.get(int(b.get("parent_index", -1))),
+                "head": b["head"],
+                "tail": b["tail"],
+            }
+            for b in bones_raw
+        ]
+        weighted_bytes, _fbx, _bsum = await asyncio.to_thread(
+            _blender_autorig_glb,
+            glb_bytes,
+            None,
+            custom_bones=bone_specs_from_rig,
+            bone_naming="unity_humanoid",
+            bake_test_clips=bool(insp.get("animations")),
+            export_fbx=False,
+            auto_ground=False,
+        )
+        inspect_info = await asyncio.to_thread(inspect_rig_glb, weighted_bytes)
+    else:
+        try:
+            weighted_bytes, inspect_info = await asyncio.to_thread(
+                recompute_skin_weights_glb,
+                glb_bytes,
+                method=method,
+                smooth_iterations=max(0, min(8, int(req.smooth_iterations or 3))),
+                falloff=float(req.falloff or 4.0),
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    rec = store.create_from_bytes(
+        weighted_bytes,
+        ext="glb",
+        kind="mesh",
+        name=f"{stem}_weighted",
+        source={"type": "rigging_studio", "action": "auto_weights", "method": method},
+        parents=[parent_id] if parent_id else [],
+        tags=sorted(set(["rigged", "weighted", method] + list(req.tags or []))),
+    )
+    return {
+        "ok": True,
+        "asset": store.asset_ref(rec),
+        **inspect_info,
+    }
+
+
+@router.post("/save-weights")
+async def save_painted_weights(req: SaveWeightsRequest):
+    """Save interactively painted JOINTS_0 / WEIGHTS_0 weight buffers into a new GLB."""
+    glb_bytes, parent_id, base_name = _load_mesh_input(req)
+    stem = Path(base_name).stem or "character"
+    for suffix in ("_painted", "_weighted"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+
+    try:
+        painted_bytes, inspect_info = await asyncio.to_thread(
+            update_skin_weights_glb,
+            glb_bytes,
+            req.primitives,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    rec = store.create_from_bytes(
+        painted_bytes,
+        ext="glb",
+        kind="mesh",
+        name=f"{stem}_painted",
+        source={"type": "rigging_studio", "action": "weight_paint"},
+        parents=[parent_id] if parent_id else [],
+        tags=sorted(set(["rigged", "weight-painted"] + list(req.tags or []))),
+    )
+    return {
+        "ok": True,
+        "asset": store.asset_ref(rec),
+        **inspect_info,
+    }
+
+
+@router.post("/load-vmd")
+async def load_vmd_motion(req: LoadVmdRequest):
+    """Parse an MMD .vmd motion file, retarget to target skeleton, and optionally bake into GLB."""
+    glb_bytes, parent_id, base_name = _load_mesh_input(req)
+    raw_vmd = str(req.vmd_base64 or "")
+    if "," in raw_vmd:
+        raw_vmd = raw_vmd.split(",", 1)[1]
+    try:
+        vmd_bytes = base64.b64decode(raw_vmd)
+    except Exception as exc:
+        raise HTTPException(400, f"Invalid base64 VMD payload: {exc}") from exc
+
+    clip_name = (req.clip_name or "MMD_Motion").strip() or "MMD_Motion"
+
+    if req.bake_into_glb:
+        try:
+            baked_bytes, summary = await asyncio.to_thread(
+                bake_vmd_into_glb,
+                glb_bytes,
+                vmd_bytes,
+                clip_name=clip_name,
+                flip_z=bool(req.flip_z),
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        inspect_info = await asyncio.to_thread(inspect_rig_glb, baked_bytes)
+        stem = Path(base_name).stem or "character"
+        rec = store.create_from_bytes(
+            baked_bytes,
+            ext="glb",
+            kind="mesh",
+            name=f"{stem}_mmd",
+            source={"type": "rigging_studio", "action": "bake_vmd", "clip": clip_name},
+            parents=[parent_id] if parent_id else [],
+            tags=sorted(set(["rigged", "animated", "mmd", "vmd"] + list(req.tags or []))),
+            meta={"vmd_summary": summary},
+        )
+        return {
+            "ok": True,
+            "baked": True,
+            "asset": store.asset_ref(rec),
+            "clip_info": summary,
+            **inspect_info,
+        }
+
+    insp = await asyncio.to_thread(inspect_rig_glb, glb_bytes)
+    if not insp.get("has_rig"):
+        raise HTTPException(400, "Target mesh must be rigged before loading a .vmd animation.")
+    try:
+        vmd_data = await asyncio.to_thread(parse_vmd, vmd_bytes)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    bounds_size = (insp.get("bounds") or {}).get("size") or [1.0, 1.75, 1.0]
+    char_h = float(bounds_size[1]) if len(bounds_size) >= 2 and float(bounds_size[1]) > 0.1 else 1.75
+    retargeted = await asyncio.to_thread(
+        retarget_vmd_to_skeleton,
+        vmd_data,
+        insp["bones"],
+        clip_name=clip_name,
+        char_height=char_h,
+        flip_z=bool(req.flip_z),
+    )
+    return {
+        "ok": True,
+        "baked": False,
+        "clip": retargeted,
     }
 
 

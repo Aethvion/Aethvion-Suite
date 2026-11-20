@@ -21,7 +21,7 @@ from core.automate import automate_routes
 from core.automate.executor import WorkflowExecutor
 from core.interfaces.dashboard import rigging_routes
 from core.modelhub import glb, registry
-from core.threed import game_profiles, rigging_engine
+from core.threed import game_profiles, rigging_engine, vmd_parser
 
 
 @pytest.fixture(autouse=True)
@@ -40,16 +40,16 @@ def isolated_env(tmp_path, monkeypatch):
     yield tmp_path
 
 
-def _make_humanoid_grid_glb(tex_size: int = 128) -> bytes:
+def _make_humanoid_grid_glb(tex_size: int = 128, y_offset: float = 0.0) -> bytes:
     """Create a multi-part subdivided humanoid box-mesh GLB (260+ tris, UVs, PBR textures)."""
     # Build torso + arms + legs boxes concatenated into a single primitive with UVs & normals
     parts = [
-        ((0.36, 0.65, 0.22), (0.0, 1.18, 0.0)),    # torso
-        ((0.22, 0.24, 0.22), (0.0, 1.66, 0.0)),    # head
-        ((0.55, 0.14, 0.14), (0.45, 1.38, 0.0)),   # left arm (+X)
-        ((0.55, 0.14, 0.14), (-0.45, 1.38, 0.0)),  # right arm (-X)
-        ((0.16, 0.85, 0.18), (0.14, 0.43, 0.0)),   # left leg
-        ((0.16, 0.85, 0.18), (-0.14, 0.43, 0.0)),  # right leg
+        ((0.36, 0.65, 0.22), (0.0, 1.18 + y_offset, 0.0)),    # torso
+        ((0.22, 0.24, 0.22), (0.0, 1.66 + y_offset, 0.0)),    # head
+        ((0.55, 0.14, 0.14), (0.45, 1.38 + y_offset, 0.0)),   # left arm (+X)
+        ((0.55, 0.14, 0.14), (-0.45, 1.38 + y_offset, 0.0)),  # right arm (-X)
+        ((0.16, 0.85, 0.18), (0.14, 0.43 + y_offset, 0.0)),   # left leg
+        ((0.16, 0.85, 0.18), (-0.14, 0.43 + y_offset, 0.0)),  # right leg
     ]
     all_pos, all_nrm, all_uv, all_idx = [], [], [], []
     base_v = 0
@@ -242,7 +242,7 @@ def test_humanoid_autorig_and_gltf_invariants(convention, expected_hips, expecte
     names = {b["name"] for b in insp["bones"]}
     assert expected_hips in names
     assert expected_arm in names
-    assert [a["name"] for a in insp["animations"]] == ["Idle", "Walk", "Run", "Jump", "Wave", "T-Pose"]
+    assert [a["name"] for a in insp["animations"]] == ["Idle", "Walk", "Run", "Jump", "Wave", "T-Pose", "MMD_StressTest"]
 
     # Deep glTF 2.0 buffer invariant checks: weights sum == 1.0, valid joints, min/max on anim inputs
     gltf_d, bin_chunk = glb.parse_glb(rigged_glb)
@@ -273,7 +273,7 @@ def test_process_game_ready_asset_pure_python_and_optional_blender():
     )
     assert res_py["report"]["passed"] is True
     assert res_py["report"]["skins"] == 1
-    assert res_py["report"]["animations"] == 6
+    assert res_py["report"]["animations"] == 7
     stats_out = glb._glb_stats(res_py["glb_bytes"])
     assert abs(stats_out["size"][1] - 1.75) < 0.02
 
@@ -348,3 +348,206 @@ def test_automate_mesh_game_ready_node_and_rigging_routes():
     unirig_tmpl = Path("core/interfaces/dashboard/templates/unirig_server.py")
     assert unirig_tmpl.is_file()
     compile(unirig_tmpl.read_text(encoding="utf-8"), str(unirig_tmpl), "exec")
+
+
+# 6. Regression Test: Negative-Y Mesh Feet Do Not Shoot Up + Auto-Ground
+
+def test_negative_y_mesh_feet_do_not_shoot_up_and_auto_ground():
+    neg_glb = _make_humanoid_grid_glb(tex_size=64, y_offset=-1.0)
+    est = rigging_engine.estimate_humanoid_landmarks(neg_glb)
+    lm = est["landmarks"]
+    assert lm["left_ankle"][1] < -0.5
+    assert lm["left_toe"][1] < lm["left_ankle"][1]
+    assert lm["right_toe"][1] < lm["right_ankle"][1]
+
+    # Auto-ground disabled: all foot/toe bones stay cleanly negative below ankle (never clamped up to 0.0!)
+    rig_ungrounded, _ = rigging_engine.rig_humanoid_glb(neg_glb, auto_ground=False)
+    insp_ug = rigging_engine.inspect_rig_glb(rig_ungrounded)
+    by_name_ug = {b["name"]: b["head"][1] for b in insp_ug["bones"]}
+    assert by_name_ug["LeftToes"] < by_name_ug["LeftFoot"] < by_name_ug["LeftLowerLeg"] < by_name_ug["LeftUpperLeg"] < by_name_ug["Hips"]
+    assert by_name_ug["RightToes"] < by_name_ug["RightFoot"] < 0.0
+
+    # Auto-ground enabled: bottom sits at Y ~ 0 and vertical chain order is preserved
+    rig_grounded, info_g = rigging_engine.rig_humanoid_glb(neg_glb, auto_ground=True)
+    assert info_g["grounded_dy"] > 0.9
+    insp_g = rigging_engine.inspect_rig_glb(rig_grounded)
+    assert abs(insp_g["bounds"]["min"][1]) < 0.01
+    by_name_g = {b["name"]: b["head"][1] for b in insp_g["bones"]}
+    assert 0.0 <= by_name_g["LeftToes"] < by_name_g["LeftFoot"] < by_name_g["LeftLowerLeg"] < by_name_g["LeftUpperLeg"] < by_name_g["Hips"]
+
+
+# 7. Manual Custom Bones Hierarchy + Re-Rigging Already-Rigged GLB Cleanup
+
+def test_manual_custom_bones_and_rerig_cleanup():
+    raw_glb = _make_humanoid_grid_glb(tex_size=64)
+    est = rigging_engine.estimate_humanoid_landmarks(raw_glb)
+    base_specs = rigging_engine.build_bone_specs(est["landmarks"], bone_naming="unity_humanoid")
+
+    custom_specs = list(base_specs) + [
+        {"id": "skirt_f", "name": "SkirtFront", "parent": "hips", "head": [0.0, 0.82, 0.14], "tail": [0.0, 0.55, 0.18]},
+        {"id": "ponytail", "name": "Ponytail_1", "parent": "head", "head": [0.0, 1.56, -0.14], "tail": [0.0, 1.28, -0.22]},
+    ]
+    rigged_24, info_24 = rigging_engine.rig_humanoid_glb(raw_glb, custom_bones=custom_specs, bake_test_clips=True)
+    assert info_24["bone_count"] == 24
+    insp_24 = rigging_engine.inspect_rig_glb(rigged_24)
+    assert insp_24["bone_count"] == 24
+    assert insp_24["skins_count"] == 1
+    assert len(insp_24["animations"]) == 7
+    names_24 = {b["name"] for b in insp_24["bones"]}
+    assert {"SkirtFront", "Ponytail_1", "Hips", "Head"}.issubset(names_24)
+
+    gltf_d, bin_chunk = glb.parse_glb(rigged_24)
+    prim = gltf_d["meshes"][0]["primitives"][0]
+    j_arr = rigging_engine._read_accessor_array(gltf_d, bin_chunk, prim["attributes"]["JOINTS_0"])
+    w_arr = rigging_engine._read_accessor_array(gltf_d, bin_chunk, prim["attributes"]["WEIGHTS_0"])
+    assert np.all((j_arr >= 0) & (j_arr < 24))
+    assert np.allclose(w_arr.sum(axis=1), 1.0, atol=1e-4)
+
+    # Re-rig the already-rigged GLB with 23 bones (should cleanly strip old skin/joints/clips)
+    rerig_23, _ = rigging_engine.rig_humanoid_glb(rigged_24, custom_bones=custom_specs[:-1], bake_test_clips=True)
+    insp_23 = rigging_engine.inspect_rig_glb(rerig_23)
+    assert insp_23["bone_count"] == 23
+    assert insp_23["skins_count"] == 1
+    assert len(insp_23["animations"]) == 7
+
+    if game_profiles.find_blender_executable() is not None:
+        bl_24, _fbx, bl_sum = rigging_routes._blender_autorig_glb(
+            rigged_24,
+            None,
+            custom_bones=custom_specs,
+            bone_naming="unity_humanoid",
+            bake_test_clips=True,
+            export_fbx=False,
+            auto_ground=False,
+        )
+        assert bl_sum.get("ok") is True
+        insp_bl = rigging_engine.inspect_rig_glb(bl_24)
+        assert insp_bl["bone_count"] == 24
+        assert {"SkirtFront", "Ponytail_1"}.issubset({b["name"] for b in insp_bl["bones"]})
+
+
+# 8. Auto-Weights (Geodesic / Capsule / Smooth) & Interactive Weight Paint Save Roundtrip
+
+def test_auto_weights_and_painted_weights_roundtrip():
+    raw_glb = _make_humanoid_grid_glb(tex_size=64)
+    rigged, _ = rigging_engine.rig_humanoid_glb(raw_glb, weight_mode="capsule", smooth_iterations=1)
+
+    for method in ("geodesic", "capsule", "smooth_only"):
+        reweighted, insp = rigging_engine.recompute_skin_weights_glb(rigged, method=method, smooth_iterations=2)
+        assert insp["bone_count"] == 22
+        assert len(insp["animations"]) == 7
+        gltf_d, bin_chunk = glb.parse_glb(reweighted)
+        w_arr = rigging_engine._read_accessor_array(gltf_d, bin_chunk, gltf_d["meshes"][0]["primitives"][0]["attributes"]["WEIGHTS_0"])
+        assert np.allclose(w_arr.sum(axis=1), 1.0, atol=1e-4)
+
+    # Save exact user-painted weights onto rigged asset via /api/rigging/save-weights
+    in_rec = store.create_from_bytes(rigged, ext="glb", kind="mesh", name="painted_test", source={"type": "test"})
+    insp0 = rigging_engine.inspect_rig_glb(rigged)
+    n_verts = insp0["primitive_vertex_counts"][0]
+
+    j_custom = np.zeros((n_verts, 4), dtype="<u2")
+    w_custom = np.zeros((n_verts, 4), dtype="<f4")
+    j_custom[:, 0] = 5
+    j_custom[:, 1] = 0
+    w_custom[:, 0] = 0.8
+    w_custom[:, 1] = 0.2
+    # Also test unnormalized vertex row gets strictly normalized by backend
+    w_custom[0] = [0.6, 0.2, 0.0, 0.0]
+
+    save_res = asyncio.run(rigging_routes.save_painted_weights(
+        rigging_routes.SaveWeightsRequest(
+            asset_id=in_rec["id"],
+            primitives=[{
+                "primitive_index": 0,
+                "joints_u16_b64": base64.b64encode(j_custom.tobytes()).decode(),
+                "weights_f32_b64": base64.b64encode(w_custom.tobytes()).decode(),
+            }],
+        )
+    ))
+    assert save_res["ok"] is True
+    saved_bytes = Path(store.get(save_res["asset"]["id"])["path"]).read_bytes()
+    gltf_p, bin_p = glb.parse_glb(saved_bytes)
+    prim_p = gltf_p["meshes"][0]["primitives"][0]
+    j_out = rigging_engine._read_accessor_array(gltf_p, bin_p, prim_p["attributes"]["JOINTS_0"])
+    w_out = rigging_engine._read_accessor_array(gltf_p, bin_p, prim_p["attributes"]["WEIGHTS_0"])
+    assert j_out[1, 0] == 5 and j_out[1, 1] == 0
+    assert np.allclose(w_out[1, :2], [0.8, 0.2], atol=1e-5)
+    assert np.allclose(w_out[0, :2], [0.75, 0.25], atol=1e-5)
+    assert np.allclose(w_out.sum(axis=1), 1.0, atol=1e-4)
+
+    # Test /api/rigging/auto-weights endpoint
+    aw_res = asyncio.run(rigging_routes.auto_weight_mesh(
+        rigging_routes.AutoWeightsRequest(asset_id=in_rec["id"], method="geodesic", smooth_iterations=2)
+    ))
+    assert aw_res["ok"] is True
+    assert aw_res["bone_count"] == 22
+
+
+# 9. Binary MMD (.vmd) Parser, Retargeter Across Conventions & GLB Baker Route
+
+def _build_test_vmd_bytes() -> bytes:
+    header = b"Vocaloid Motion Data 0002".ljust(30, b"\x00") + "TestModel".encode("cp932").ljust(20, b"\x00")
+    interp = bytes(64)
+    recs = []
+    specs = [
+        ("センター", 0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+        ("センター", 30, (2.0, 1.5, -1.0), (0.0, 0.0, 0.0, 1.0)),
+        ("上半身", 0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+        ("上半身", 15, (0.0, 0.0, 0.0), (0.2, 0.0, 0.0, 0.9798)),
+        ("左腕", 0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+        ("左腕", 30, (0.0, 0.0, 0.0), (0.0, 0.0, 0.5, 0.866)),
+        ("右足", 0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+        ("右足", 30, (0.0, 0.0, 0.0), (-0.5, 0.0, 0.0, 0.866)),
+        ("左ひざ", 0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+        ("左ひざ", 30, (0.0, 0.0, 0.0), (0.5, 0.0, 0.0, 0.866)),
+    ]
+    for jp_name, f_num, pos, quat in specs:
+        name_b = jp_name.encode("cp932")[:15].ljust(15, b"\x00")
+        recs.append(struct.pack(
+            "<15sIfffffff64s",
+            name_b,
+            f_num,
+            pos[0], pos[1], pos[2],
+            quat[0], quat[1], quat[2], quat[3],
+            interp,
+        ))
+    return header + struct.pack("<I", len(recs)) + b"".join(recs)
+
+
+def test_vmd_parser_retarget_and_bake_route():
+    vmd_bytes = _build_test_vmd_bytes()
+    parsed = vmd_parser.parse_vmd(vmd_bytes)
+    assert parsed["version"] == 2
+    assert parsed["duration_sec"] == 1.0
+    assert set(parsed["bones"].keys()) == {"センター", "上半身", "左腕", "右足", "左ひざ"}
+
+    raw_glb = _make_humanoid_grid_glb(tex_size=64)
+    for conv in ("unity_humanoid", "mixamo", "unreal_mannequin"):
+        rigged, _ = rigging_engine.rig_humanoid_glb(raw_glb, bone_naming=conv)
+        insp = rigging_engine.inspect_rig_glb(rigged)
+        retargeted = vmd_parser.retarget_vmd_to_skeleton(parsed, insp["bones"], clip_name="DanceCheck", char_height=1.78)
+        assert retargeted["duration"] == 1.0
+        # 5 bones -> 6 tracks (センター drives hips pos+rot + 4 other rot tracks)
+        assert len(retargeted["tracks"]) == 6
+        assert len(retargeted["unmatched_bones"]) == 0
+        for tr in retargeted["tracks"]:
+            if tr["path"] == "rotation":
+                norms = [sum(v * v for v in q) for q in tr["values"]]
+                assert all(abs(n - 1.0) < 1e-4 for n in norms)
+
+    rig_u, _ = rigging_engine.rig_humanoid_glb(raw_glb, bone_naming="unity_humanoid")
+    in_rec = store.create_from_bytes(rig_u, ext="glb", kind="mesh", name="mmd_char", source={"type": "test"})
+    vmd_b64 = base64.b64encode(vmd_bytes).decode()
+
+    prev_res = asyncio.run(rigging_routes.load_vmd_motion(
+        rigging_routes.LoadVmdRequest(asset_id=in_rec["id"], vmd_base64=vmd_b64, clip_name="PreviewDance", bake_into_glb=False)
+    ))
+    assert prev_res["ok"] is True and prev_res["baked"] is False
+    assert len(prev_res["clip"]["tracks"]) == 6
+
+    bake_res = asyncio.run(rigging_routes.load_vmd_motion(
+        rigging_routes.LoadVmdRequest(asset_id=in_rec["id"], vmd_base64=vmd_b64, clip_name="BakedDance", bake_into_glb=True)
+    ))
+    assert bake_res["ok"] is True and bake_res["baked"] is True
+    assert len(bake_res["animations"]) == 8
+    assert any(a["name"] == "BakedDance" for a in bake_res["animations"])

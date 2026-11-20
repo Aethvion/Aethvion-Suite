@@ -1,5 +1,5 @@
 """
-core/threed — 3D Game-Ready Asset Profiles, Auto-Rigging, and Animation helpers.
+core/threed — 3D Game-Ready Asset Profiles, Auto-Rigging, MMD VMD & Animation helpers.
 """
 
 from .game_profiles import (
@@ -15,14 +15,24 @@ from .game_profiles import (
 from .rigging_engine import (
     BONE_CONVENTIONS,
     BONE_TREE,
+    build_custom_bone_specs,
     estimate_humanoid_landmarks,
     inspect_rig_glb,
+    recompute_skin_weights_glb,
     rig_humanoid_glb,
+    update_skin_weights_glb,
+)
+from .vmd_parser import (
+    bake_vmd_into_glb,
+    parse_vmd,
+    retarget_vmd_to_skeleton,
 )
 
 __all__ = [
     "BONE_CONVENTIONS",
     "BONE_TREE",
+    "bake_vmd_into_glb",
+    "build_custom_bone_specs",
     "delete_custom_profile",
     "estimate_humanoid_landmarks",
     "find_blender_executable",
@@ -30,8 +40,12 @@ __all__ = [
     "inspect_rig_glb",
     "list_profiles",
     "pack_engine_pbr_maps",
+    "parse_vmd",
     "process_game_ready_asset",
+    "recompute_skin_weights_glb",
     "resize_glb_textures",
+    "retarget_vmd_to_skeleton",
     "rig_humanoid_glb",
     "save_custom_profile",
+    "update_skin_weights_glb",
 ]

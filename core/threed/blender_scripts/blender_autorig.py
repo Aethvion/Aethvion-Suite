@@ -1,7 +1,7 @@
 """
 Headless Blender script — build an Armature from skeleton joint definitions, bind meshes
 using Automatic Bone Heat Weights (falling back to Envelope weights if needed), optionally
-bake test animation actions, and export rigged .glb (and optional .fbx).
+bake test animation actions (including MMD_StressTest), and export rigged .glb (and optional .fbx).
 
 Run:
     blender --background --factory-startup --python blender_autorig.py -- <config.json>
@@ -24,7 +24,11 @@ def _mesh_objects():
     return [o for o in bpy.context.scene.objects if o.type == "MESH"]
 
 
-def _bake_clip(arm_obj, bone_map: dict, action_name: str, keyframes: list):
+def _armature_objects():
+    return [o for o in bpy.context.scene.objects if o.type == "ARMATURE"]
+
+
+def _bake_clip(arm_obj, action_name: str, keyframes: list):
     action = bpy.data.actions.new(name=action_name)
     arm_obj.animation_data_create()
     arm_obj.animation_data.action = action
@@ -37,6 +41,8 @@ def _bake_clip(arm_obj, bone_map: dict, action_name: str, keyframes: list):
             pb.rotation_mode = "XYZ"
             pb.rotation_euler = Euler((0.0, 0.0, 0.0), "XYZ")
         for bname, deg_xyz in poses.items():
+            if not bname:
+                continue
             pb = arm_obj.pose.bones.get(bname)
             if pb is None:
                 continue
@@ -60,14 +66,54 @@ def main() -> None:
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.import_scene.gltf(filepath=cfg["input_glb"])
 
-    # Normalize existing transforms onto vertices before rigging
-    bpy.ops.object.select_all(action="DESELECT")
+    # Clean up any pre-existing rig / vertex groups / armatures before re-rigging
     mesh_objs = _mesh_objects()
-    for m in mesh_objs:
-        m.select_set(True)
     if mesh_objs:
+        bpy.ops.object.select_all(action="DESELECT")
+        for m in mesh_objs:
+            m.select_set(True)
+        bpy.context.view_layer.objects.active = mesh_objs[0]
+        if any(m.parent is not None for m in mesh_objs):
+            bpy.ops.object.parent_clear(type="CLEAR_KEEP_TRANSFORM")
+        for m in mesh_objs:
+            for mod in list(m.modifiers):
+                if mod.type == "ARMATURE":
+                    m.modifiers.remove(mod)
+            m.vertex_groups.clear()
+
+    for old_arm in _armature_objects():
+        bpy.data.objects.remove(old_arm, do_unlink=True)
+    for act in list(bpy.data.actions):
+        bpy.data.actions.remove(act)
+
+    # Normalize existing transforms onto vertices before rigging
+    mesh_objs = _mesh_objects()
+    if mesh_objs:
+        bpy.ops.object.select_all(action="DESELECT")
+        for m in mesh_objs:
+            m.select_set(True)
         bpy.context.view_layer.objects.active = mesh_objs[0]
         bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+
+    # Optional auto-ground to Z = 0 in Blender space (= Y = 0 in glTF)
+    ground_dy = 0.0
+    if cfg.get("auto_ground", False) and mesh_objs:
+        min_z = None
+        for m in mesh_objs:
+            mw = m.matrix_world
+            for v in m.data.vertices:
+                z = (mw @ v.co).z
+                if min_z is None or z < min_z:
+                    min_z = z
+        if min_z is not None and abs(min_z) > 0.01:
+            ground_dy = -float(min_z)
+            for m in mesh_objs:
+                m.location.z += ground_dy
+            bpy.ops.object.select_all(action="DESELECT")
+            for m in mesh_objs:
+                m.select_set(True)
+            bpy.context.view_layer.objects.active = mesh_objs[0]
+            bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
 
     arm_data = bpy.data.armatures.new("HumanoidRigData")
     arm_obj = bpy.data.objects.new("HumanoidRig", arm_data)
@@ -75,15 +121,20 @@ def main() -> None:
     bpy.context.view_layer.objects.active = arm_obj
     bpy.ops.object.mode_set(mode="EDIT")
 
-    edit_bones = {}
+    edit_bones_by_key = {}
     name_by_canonical = {}
-    for b in cfg["bones"]:
-        cname = b["canonical"]
+    for idx, b in enumerate(cfg["bones"]):
+        key = str(b.get("id") or b.get("canonical") or b["name"] or f"Bone_{idx}")
+        cname = b.get("canonical")
         bname = b["name"]
-        name_by_canonical[cname] = bname
+        if cname:
+            name_by_canonical[cname] = bname
+
         eb = arm_data.edit_bones.new(bname)
-        head = _gltf_to_blender(b["head"])
-        tail = _gltf_to_blender(b["tail"])
+        head_pt = [float(b["head"][0]), float(b["head"][1]) + ground_dy, float(b["head"][2])]
+        tail_pt = [float(b["tail"][0]), float(b["tail"][1]) + ground_dy, float(b["tail"][2])]
+        head = _gltf_to_blender(head_pt)
+        tail = _gltf_to_blender(tail_pt)
         dx = tail[0] - head[0]
         dy = tail[1] - head[1]
         dz = tail[2] - head[2]
@@ -91,12 +142,20 @@ def main() -> None:
             tail = (head[0], head[1], head[2] + 0.05)
         eb.head = head
         eb.tail = tail
-        edit_bones[cname] = eb
 
-    for b in cfg["bones"]:
-        parent_c = b.get("parent")
-        if parent_c and parent_c in edit_bones:
-            edit_bones[b["canonical"]].parent = edit_bones[parent_c]
+        edit_bones_by_key[key] = eb
+        edit_bones_by_key.setdefault(bname, eb)
+        if cname:
+            edit_bones_by_key.setdefault(cname, eb)
+
+    for idx, b in enumerate(cfg["bones"]):
+        key = str(b.get("id") or b.get("canonical") or b["name"] or f"Bone_{idx}")
+        parent_ref = b.get("parent")
+        if parent_ref:
+            p_eb = edit_bones_by_key.get(str(parent_ref))
+            c_eb = edit_bones_by_key.get(key) or edit_bones_by_key.get(b["name"])
+            if p_eb is not None and c_eb is not None and p_eb is not c_eb:
+                c_eb.parent = p_eb
 
     bpy.ops.object.mode_set(mode="OBJECT")
 
@@ -109,7 +168,6 @@ def main() -> None:
         return False
 
     def _fill_unweighted_vertices(objs, arm) -> None:
-        # Collect armature bone midpoints for any vertex left unweighted
         mids = [(pb.name, (pb.head + pb.tail) * 0.5) for pb in arm.pose.bones]
         if not mids:
             return
@@ -167,14 +225,20 @@ def main() -> None:
     _fill_unweighted_vertices(mesh_objs, arm_obj)
 
     if cfg.get("bake_test_clips", True):
+        hips = name_by_canonical.get("hips", "")
+        spine = name_by_canonical.get("spine", "")
+        chest = name_by_canonical.get("chest", "")
         l_arm = name_by_canonical.get("left_upper_arm", "")
         r_arm = name_by_canonical.get("right_upper_arm", "")
+        l_fore = name_by_canonical.get("left_lower_arm", "")
+        r_fore = name_by_canonical.get("right_lower_arm", "")
         l_leg = name_by_canonical.get("left_upper_leg", "")
         r_leg = name_by_canonical.get("right_upper_leg", "")
-        chest = name_by_canonical.get("chest", "")
+        l_knee = name_by_canonical.get("left_lower_leg", "")
+        r_knee = name_by_canonical.get("right_lower_leg", "")
+
         _bake_clip(
             arm_obj,
-            name_by_canonical,
             "Idle",
             [
                 (1, {chest: (0, 0, 0)}),
@@ -184,12 +248,24 @@ def main() -> None:
         )
         _bake_clip(
             arm_obj,
-            name_by_canonical,
             "Walk",
             [
                 (1, {l_leg: (-22, 0, 0), r_leg: (20, 0, 0), l_arm: (16, 0, 0), r_arm: (-16, 0, 0)}),
                 (15, {l_leg: (20, 0, 0), r_leg: (-22, 0, 0), l_arm: (-16, 0, 0), r_arm: (16, 0, 0)}),
                 (30, {l_leg: (-22, 0, 0), r_leg: (20, 0, 0), l_arm: (16, 0, 0), r_arm: (-16, 0, 0)}),
+            ],
+        )
+        _bake_clip(
+            arm_obj,
+            "MMD_StressTest",
+            [
+                (1, {hips: (0, 0, 0), spine: (0, 0, 0)}),
+                (20, {spine: (5, 22, 8), l_arm: (20, 0, 100), l_fore: (-75, 0, 0)}),
+                (45, {spine: (22, 0, 0), l_leg: (-82, 0, 12), r_leg: (-82, 0, -12), l_knee: (108, 0, 0), r_knee: (108, 0, 0), l_arm: (0, 0, 125), r_arm: (0, 0, -125)}),
+                (70, {l_leg: (-98, 0, 10), r_leg: (10, 0, 0), l_knee: (10, 0, 0), spine: (-10, -15, 0)}),
+                (95, {hips: (0, 180, 0), l_leg: (-65, 0, 8), r_leg: (-65, 0, -8), l_knee: (95, 0, 0), r_knee: (95, 0, 0)}),
+                (120, {hips: (0, 360, 0), l_arm: (-50, -25, 110), r_arm: (-50, 25, -110), l_fore: (-105, 0, 0), r_fore: (-105, 0, 0)}),
+                (150, {hips: (0, 360, 0), spine: (0, 0, 0), l_arm: (0, 0, 0), r_arm: (0, 0, 0), l_leg: (0, 0, 0), r_leg: (0, 0, 0)}),
             ],
         )
 

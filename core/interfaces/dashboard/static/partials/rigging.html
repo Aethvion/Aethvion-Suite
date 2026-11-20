@@ -20,8 +20,8 @@
                 </select>
                 <div class="rg-dropzone" id="rg-dropzone">
                     <i class="fas fa-cloud-arrow-up"></i>
-                    <span id="rg-drop-label">Drop local .glb file or click to load</span>
-                    <input type="file" id="rg-file-input" hidden accept=".glb,.gltf">
+                    <span id="rg-drop-label">Drop local .glb or .vmd file, or click</span>
+                    <input type="file" id="rg-file-input" hidden accept=".glb,.gltf,.vmd">
                 </div>
             </div>
 
@@ -46,23 +46,34 @@
                     <option value="unreal_mannequin">Unreal Mannequin (pelvis, spine_01...)</option>
                 </select>
 
+                <label class="rg-label">Auto-Weight Algorithm</label>
+                <select id="rg-weight-mode" class="rg-select">
+                    <option value="geodesic" selected>Geodesic Heat (Topology-Aware)</option>
+                    <option value="capsule">Capsule Distance Fast</option>
+                </select>
+
                 <label class="rg-check">
                     <input type="checkbox" id="rg-bake-clips" checked>
-                    <span>Bake test animations (Idle, Walk, Run, Jump, Wave)</span>
+                    <span>Bake test animations (Idle, Walk, Run, Jump, Wave, MMD Stress Test)</span>
+                </label>
+
+                <label class="rg-check">
+                    <input type="checkbox" id="rg-auto-ground" checked>
+                    <span>Auto-ground feet to Y = 0</span>
                 </label>
 
                 <div class="rg-btn-row">
                     <button type="button" class="rg-btn-secondary" id="rg-toggle-landmarks">
-                        <i class="fas fa-crosshairs"></i> Joint Markers
+                        <i class="fas fa-bone"></i> Edit Bones
                     </button>
-                    <button type="button" class="rg-btn-secondary" id="rg-reset-landmarks" title="Re-estimate joint markers from mesh">
+                    <button type="button" class="rg-btn-secondary" id="rg-reset-landmarks" title="Re-estimate joint positions from mesh geometry">
                         <i class="fas fa-wand-magic"></i> Reset
                     </button>
                 </div>
 
                 <label class="rg-check" id="rg-mirror-row" style="display:none;">
                     <input type="checkbox" id="rg-mirror-x" checked>
-                    <span>Mirror X symmetry when moving markers</span>
+                    <span>Mirror X symmetry when moving bones</span>
                 </label>
 
                 <button type="button" class="rg-btn-primary" id="rg-autorig-btn" disabled>
@@ -117,7 +128,7 @@
             <div class="rg-empty" id="rg-empty">
                 <i class="fas fa-person-running"></i>
                 <h4>Rigging &amp; Animation Studio</h4>
-                <p>Select a generated 3D character/mesh on the left or drop a <code>.glb</code> file to auto-rig, inspect bones, test animations, and export game-ready assets.</p>
+                <p>Select a generated 3D character/mesh on the left or drop a <code>.glb</code> file to auto-rig, manually adjust bones, paint weights, test with MMD motion, and export game-ready assets.</p>
             </div>
 
             <div id="rg-three-container" class="rg-three-container"></div>
@@ -137,6 +148,12 @@
                     <button type="button" class="rg-chip" id="rg-btn-pose" title="Toggle Interactive Bone Rotation Gizmo">
                         <i class="fas fa-arrows-spin"></i> Pose Gizmo
                     </button>
+                    <button type="button" class="rg-chip" id="rg-btn-edit-bones" title="Manually move, add, or delete skeleton bones">
+                        <i class="fas fa-sitemap"></i> Edit Bones
+                    </button>
+                    <button type="button" class="rg-chip" id="rg-btn-weight-paint" title="Interactive 3D vertex weight painting & heatmap">
+                        <i class="fas fa-paint-brush"></i> Weight Paint
+                    </button>
                     <button type="button" class="rg-chip" id="rg-btn-wire" title="Toggle Wireframe">
                         <i class="fas fa-border-all"></i> Wire
                     </button>
@@ -155,6 +172,9 @@
                     <button type="button" class="rg-chip" id="rg-btn-reset-cam" title="Fit model in camera"><i class="fas fa-camera"></i></button>
                 </div>
             </div>
+
+            <!-- Floating Mode Hint Banner -->
+            <div class="rg-mode-hint" id="rg-mode-hint" style="display:none;"></div>
         </div>
 
         <!-- Bottom Animation Playback & Timeline Dock -->
@@ -173,6 +193,24 @@
                     <input type="checkbox" id="rg-anim-loop" checked>
                     <span>Loop</span>
                 </label>
+
+                <div class="rg-tl-mmd-group">
+                    <button type="button" class="rg-mini-btn rg-mmd-btn" id="rg-btn-mmd-test" disabled title="Play built-in MMD high-range stress-test dance sequence">
+                        <i class="fas fa-bolt"></i> MMD Test
+                    </button>
+                    <button type="button" class="rg-mini-btn" id="rg-btn-load-vmd" disabled title="Load a real MMD .vmd motion file onto the skeleton">
+                        <i class="fas fa-file-import"></i> Load .vmd
+                    </button>
+                    <input type="file" id="rg-vmd-input" hidden accept=".vmd">
+                    <label class="rg-check rg-tl-flip" title="Flip character forward direction if facing backwards during MMD playback">
+                        <input type="checkbox" id="rg-vmd-flip">
+                        <span>Flip Z</span>
+                    </label>
+                    <button type="button" class="rg-mini-btn rg-bake-vmd-btn" id="rg-btn-bake-vmd" style="display:none;" title="Bake loaded .vmd animation clip permanently into a saved .GLB">
+                        <i class="fas fa-floppy-disk"></i> Bake VMD
+                    </button>
+                </div>
+
                 <select id="rg-anim-speed" class="rg-select rg-speed-select">
                     <option value="0.25">0.25x</option>
                     <option value="0.5">0.5x</option>
@@ -188,7 +226,7 @@
         </div>
     </main>
 
-    <!-- Right Panel: Bone Hierarchy Tree, Bone Pose Sliders & Asset Telemetry -->
+    <!-- Right Panel: Bone Hierarchy Tree, Contextual Tools & Asset Telemetry -->
     <aside class="rg-inspector">
         <div class="rg-panel-hdr">
             <h3><i class="fas fa-sitemap"></i> Skeleton &amp; Inspector</h3>
@@ -204,6 +242,7 @@
             <div class="rg-tree-empty">Load a rigged mesh or run Auto-Rig to inspect joints.</div>
         </div>
 
+        <!-- Contextual: Bone Pose Sliders (View / Pose mode) -->
         <div class="rg-bone-pose" id="rg-bone-pose" style="display:none;">
             <div class="rg-sec-title">
                 <span id="rg-selected-bone-name">Bone Pose</span>
@@ -224,6 +263,125 @@
                 <input type="range" id="rg-rot-z" min="-180" max="180" step="1" value="0">
                 <span id="rg-rot-z-val">0°</span>
             </div>
+        </div>
+
+        <!-- Contextual: Manual Bone Editor Panel -->
+        <div class="rg-eb-panel" id="rg-bone-editor-panel" style="display:none;">
+            <div class="rg-sec-title">
+                <span id="rg-eb-selected-title">Manual Bone Editor</span>
+                <button type="button" class="rg-mini-btn" id="rg-eb-reset" title="Reset bones from mesh silhouette">Reset</button>
+            </div>
+
+            <div class="rg-eb-fields">
+                <div>
+                    <label class="rg-label">Bone Name</label>
+                    <input type="text" id="rg-eb-name" class="rg-input" placeholder="Select a joint...">
+                </div>
+                <div>
+                    <label class="rg-label">Parent Bone</label>
+                    <select id="rg-eb-parent" class="rg-select"></select>
+                </div>
+                <div>
+                    <label class="rg-label">Joint Position (X / Y / Z m)</label>
+                    <div class="rg-xyz-grid">
+                        <input type="number" id="rg-eb-x" class="rg-input" step="0.005">
+                        <input type="number" id="rg-eb-y" class="rg-input" step="0.005">
+                        <input type="number" id="rg-eb-z" class="rg-input" step="0.005">
+                    </div>
+                </div>
+            </div>
+
+            <div class="rg-check-grid">
+                <label class="rg-check">
+                    <input type="checkbox" id="rg-eb-mirror" checked>
+                    <span>Mirror X Symmetry</span>
+                </label>
+                <label class="rg-check">
+                    <input type="checkbox" id="rg-eb-move-children" checked>
+                    <span>Move Children</span>
+                </label>
+            </div>
+
+            <div class="rg-tool-grid">
+                <button type="button" class="rg-btn-secondary" id="rg-eb-add">
+                    <i class="fas fa-plus"></i> Add Child Bone
+                </button>
+                <button type="button" class="rg-btn-secondary" id="rg-eb-delete">
+                    <i class="fas fa-trash"></i> Delete
+                </button>
+            </div>
+
+            <button type="button" class="rg-btn-primary" id="rg-eb-apply">
+                <i class="fas fa-check"></i> Apply Skeleton &amp; Re-Bind
+            </button>
+        </div>
+
+        <!-- Contextual: 3D Weight Paint Panel -->
+        <div class="rg-wp-panel" id="rg-weight-paint-panel" style="display:none;">
+            <div class="rg-sec-title">
+                <span>Weight Paint Brush</span>
+                <span class="rg-badge" id="rg-wp-bone-name">Select Bone</span>
+            </div>
+
+            <div class="rg-wp-legend">
+                <span>0.0</span>
+                <div class="rg-wp-gradient"></div>
+                <span>1.0</span>
+            </div>
+
+            <div class="rg-seg-row" id="rg-wp-modes">
+                <button type="button" class="rg-seg-btn active" data-wp-mode="add">Add</button>
+                <button type="button" class="rg-seg-btn" data-wp-mode="sub">Subtract</button>
+                <button type="button" class="rg-seg-btn" data-wp-mode="set">Set</button>
+                <button type="button" class="rg-seg-btn" data-wp-mode="smooth">Smooth</button>
+            </div>
+
+            <div class="rg-rot-row">
+                <label>Radius</label>
+                <input type="range" id="rg-wp-radius" min="0.02" max="0.40" step="0.01" value="0.12">
+                <span id="rg-wp-radius-val">0.12</span>
+            </div>
+            <div class="rg-rot-row">
+                <label>Strength</label>
+                <input type="range" id="rg-wp-strength" min="0.05" max="1" step="0.05" value="0.45">
+                <span id="rg-wp-strength-val">0.45</span>
+            </div>
+            <div class="rg-rot-row" id="rg-wp-target-row" style="display:none;">
+                <label>Weight</label>
+                <input type="range" id="rg-wp-target" min="0" max="1" step="0.05" value="1">
+                <span id="rg-wp-target-val">1.00</span>
+            </div>
+
+            <div class="rg-check-grid">
+                <label class="rg-check">
+                    <input type="checkbox" id="rg-wp-mirror" checked>
+                    <span>X-Mirror</span>
+                </label>
+                <label class="rg-check">
+                    <input type="checkbox" id="rg-wp-normalize" checked>
+                    <span>Auto-Normalize</span>
+                </label>
+            </div>
+
+            <div class="rg-tool-grid">
+                <button type="button" class="rg-mini-btn" id="rg-wp-undo" title="Undo stroke (Ctrl+Z)"><i class="fas fa-rotate-left"></i> Undo</button>
+                <button type="button" class="rg-mini-btn" id="rg-wp-redo" title="Redo stroke (Ctrl+Y)"><i class="fas fa-rotate-right"></i> Redo</button>
+                <button type="button" class="rg-mini-btn" id="rg-wp-smooth-all">Smooth All</button>
+                <button type="button" class="rg-mini-btn" id="rg-wp-norm-all">Normalize</button>
+            </div>
+
+            <div class="rg-tool-grid">
+                <button type="button" class="rg-btn-secondary" id="rg-wp-auto-geo">
+                    <i class="fas fa-wand-magic-sparkles"></i> Geodesic Auto
+                </button>
+                <button type="button" class="rg-btn-secondary" id="rg-wp-auto-blender">
+                    <i class="fas fa-cube"></i> Blender Heat
+                </button>
+            </div>
+
+            <button type="button" class="rg-btn-primary" id="rg-wp-save">
+                <i class="fas fa-floppy-disk"></i> Save Painted Weights (.GLB)
+            </button>
         </div>
 
         <div class="rg-telemetry" id="rg-telemetry">
