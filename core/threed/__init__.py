@@ -12,6 +12,11 @@ from .game_profiles import (
     resize_glb_textures,
     save_custom_profile,
 )
+from .mesh_thumbnail import (
+    inspect_mesh_metadata,
+    render_fallback_mesh_icon,
+    render_glb_thumbnail,
+)
 from .rigging_engine import (
     BONE_CONVENTIONS,
     BONE_TREE,
@@ -37,12 +42,15 @@ __all__ = [
     "estimate_humanoid_landmarks",
     "find_blender_executable",
     "get_profile",
+    "inspect_mesh_metadata",
     "inspect_rig_glb",
     "list_profiles",
     "pack_engine_pbr_maps",
     "parse_vmd",
     "process_game_ready_asset",
     "recompute_skin_weights_glb",
+    "render_fallback_mesh_icon",
+    "render_glb_thumbnail",
     "resize_glb_textures",
     "retarget_vmd_to_skeleton",
     "rig_humanoid_glb",

@@ -19,6 +19,7 @@
                     <p class="tg-drop-text">Click or drag image</p>
                     <img id="tg-preview" class="tg-drop-preview">
                 </div>
+                <div class="tg-input-filename" id="tg-input-filename"></div>
                 <input type="file" id="tg-file-input" hidden accept="image/*">
             </div>
 
@@ -113,6 +114,11 @@
                 <label class="tg-label">Seed</label>
                 <input type="number" class="tg-input" id="tg-seed" placeholder="Random">
             </div>
+
+            <div class="tg-group">
+                <label class="tg-label" for="tg-output-name">Output Model Name</label>
+                <input type="text" class="tg-input" id="tg-output-name" placeholder="Auto from input image">
+            </div>
         </div>
     </aside>
 
@@ -160,6 +166,9 @@
                     <div class="tg-view-control-labeled" title="Reset camera view" id="ctrl-reset-cam">
                         <i class="fas fa-camera"></i> <span>Reset View</span>
                     </div>
+                    <div class="tg-view-control-labeled" title="Capture current view as cached model icon" id="ctrl-snap-thumb">
+                        <i class="fas fa-image"></i> <span>Snap Icon</span>
+                    </div>
                 </div>
                 
                 <!-- Technical Stats Panel (Full Info) -->
@@ -186,7 +195,17 @@
     <!-- Right Panel: Assets -->
     <aside class="tg-history">
         <div class="tg-history-header">
-            <h4 class="tg-history-title">Recent Assets</h4>
+            <h4 class="tg-history-title">3D Models</h4>
+        </div>
+        <div class="tg-history-tools">
+            <input type="search" id="tg-history-search" class="tg-input tg-history-search" placeholder="Search name, image, textured…">
+            <div class="tg-filter-chips" id="tg-history-filters">
+                <button type="button" class="tg-fchip active" data-filter="all">All</button>
+                <button type="button" class="tg-fchip" data-filter="textured">Textured</button>
+                <button type="button" class="tg-fchip" data-filter="rigged">Rigged</button>
+                <button type="button" class="tg-fchip" data-filter="animated">Anim</button>
+                <button type="button" class="tg-fchip" data-filter="game_ready">Game</button>
+            </div>
         </div>
         <div class="tg-history-list" id="tg-history-list">
             <!-- Asset cards will be injected here dynamically -->

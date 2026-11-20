@@ -180,3 +180,107 @@
     .al-split { flex-direction: column; }
     .al-detail { width: auto; max-width: none; border-left: none; border-top: 1px solid var(--surface-border, rgba(255,255,255,0.06)); }
 }
+
+/* 3D Mesh Filters & Metadata Badges */
+.al-mesh-filters {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    padding: 0 1.5rem 0.65rem;
+}
+
+.al-mf-label {
+    font-size: 0.7rem;
+    color: var(--text-tertiary);
+    margin-right: 0.15rem;
+}
+
+.al-mf-chip {
+    border: 1px solid var(--surface-border, rgba(255,255,255,0.1));
+    background: var(--surface, rgba(255,255,255,0.03));
+    color: var(--text-secondary);
+    font-size: 0.68rem;
+    font-weight: 600;
+    padding: 0.2rem 0.58rem;
+    border-radius: 999px;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.15s ease;
+}
+
+.al-mf-chip:hover {
+    color: var(--text-primary);
+    border-color: color-mix(in srgb, var(--primary) 45%, transparent);
+}
+
+.al-mf-chip.active {
+    background: color-mix(in srgb, var(--primary) 18%, transparent);
+    border-color: var(--primary);
+    color: var(--primary);
+}
+
+.al-card-sub-img {
+    font-size: 0.66rem;
+    color: #7dd3fc;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-top: 0.15rem;
+}
+
+.al-card-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+    margin-top: 0.28rem;
+}
+
+.al-mbadge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 0.6rem;
+    font-weight: 600;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.05);
+    color: #cbd5e1;
+}
+
+.al-mbadge--tex {
+    background: rgba(16, 185, 129, 0.16);
+    border-color: rgba(16, 185, 129, 0.42);
+    color: #6ee7b7;
+}
+
+.al-mbadge--rig {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.42);
+    color: #7dd3fc;
+}
+
+.al-mbadge--anim {
+    background: rgba(168, 85, 247, 0.18);
+    border-color: rgba(168, 85, 247, 0.45);
+    color: #d8b4fe;
+}
+
+.al-mbadge--wp {
+    background: rgba(236, 72, 153, 0.16);
+    border-color: rgba(236, 72, 153, 0.42);
+    color: #f9a8d4;
+}
+
+.al-mbadge--game {
+    background: rgba(245, 158, 11, 0.16);
+    border-color: rgba(245, 158, 11, 0.42);
+    color: #fcd34d;
+}
+
+.al-mbadge--tris,
+.al-mbadge--muted {
+    background: rgba(148, 163, 184, 0.1);
+    border-color: rgba(148, 163, 184, 0.22);
+    color: #94a3b8;
+}

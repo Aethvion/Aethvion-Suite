@@ -838,3 +838,197 @@
     background: rgba(236, 72, 153, 0.28);
     color: #fbcfe8;
 }
+
+/* Visual 3D Asset Picker & Metadata Badges */
+.rg-asset-search {
+    width: 100%;
+    font-size: 0.72rem;
+    padding: 0.38rem 0.55rem;
+}
+
+.rg-filter-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+}
+
+.rg-fchip {
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(255, 255, 255, 0.03);
+    color: #94a3b8;
+    font-size: 0.64rem;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 99px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.rg-fchip:hover {
+    color: #e2e8f0;
+    border-color: rgba(56, 189, 248, 0.35);
+}
+
+.rg-fchip.active {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: rgba(56, 189, 248, 0.55);
+    color: #7dd3fc;
+}
+
+.rg-asset-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 215px;
+    overflow-y: auto;
+    padding-right: 2px;
+}
+
+.rg-asset-empty {
+    font-size: 0.71rem;
+    color: #64748b;
+    padding: 0.65rem 0.5rem;
+    text-align: center;
+    border: 1px dashed rgba(255, 255, 255, 0.1);
+    border-radius: 8px;
+}
+
+.rg-asset-card {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 6px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(15, 23, 42, 0.6);
+    cursor: pointer;
+    text-align: left;
+    transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.rg-asset-card:hover {
+    border-color: rgba(56, 189, 248, 0.4);
+    background: rgba(30, 41, 59, 0.75);
+}
+
+.rg-asset-card.active {
+    border-color: rgba(56, 189, 248, 0.85);
+    background: rgba(14, 116, 144, 0.22);
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25);
+}
+
+.rg-card-thumb {
+    width: 48px;
+    height: 48px;
+    border-radius: 6px;
+    object-fit: cover;
+    background: #0a0f1a;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    flex-shrink: 0;
+}
+
+.rg-card-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.rg-card-title {
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: #e2e8f0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.rg-card-sub {
+    font-size: 0.63rem;
+    color: #94a3b8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.rg-meta-badges {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px;
+    margin-top: 1px;
+}
+
+.rg-mbadge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 0.58rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.05);
+    color: #cbd5e1;
+}
+
+.rg-mbadge--tex {
+    background: rgba(16, 185, 129, 0.16);
+    border-color: rgba(16, 185, 129, 0.42);
+    color: #6ee7b7;
+}
+
+.rg-mbadge--rig {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.42);
+    color: #7dd3fc;
+}
+
+.rg-mbadge--anim {
+    background: rgba(168, 85, 247, 0.18);
+    border-color: rgba(168, 85, 247, 0.45);
+    color: #d8b4fe;
+}
+
+.rg-mbadge--wp {
+    background: rgba(236, 72, 153, 0.16);
+    border-color: rgba(236, 72, 153, 0.42);
+    color: #f9a8d4;
+}
+
+.rg-mbadge--game {
+    background: rgba(245, 158, 11, 0.16);
+    border-color: rgba(245, 158, 11, 0.42);
+    color: #fcd34d;
+}
+
+.rg-mbadge--tris,
+.rg-mbadge--muted {
+    background: rgba(148, 163, 184, 0.1);
+    border-color: rgba(148, 163, 184, 0.22);
+    color: #94a3b8;
+}
+
+.rg-name-block {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.rg-name-row {
+    display: flex;
+    gap: 5px;
+    align-items: center;
+}
+
+.rg-name-row .rg-input {
+    flex: 1;
+    min-width: 0;
+    font-size: 0.72rem;
+    padding: 0.34rem 0.5rem;
+}
+
+.rg-save-name-btn {
+    padding: 0.34rem 0.6rem;
+    font-size: 0.68rem;
+}

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from core.assets import store, values
@@ -108,13 +109,22 @@ def invoke(
         return _fail(f"{type(exc).__name__}: {exc}")
 
     parents = [pid for pid in (values.asset_id_of(image), values.asset_id_of(mesh), values.asset_id_of(audio)) if pid]
+    img_name, img_id = _resolve_input_image_meta(image, parents)
     src = {"type": "modelhub", **(source or {}), "endpoint": endpoint["id"], "capability": capability}
     out_kind = (endpoint.get("definition") or {}).get("output", {}).get("kind") or output_kind(capability)
+    ep_short = endpoint["id"].split(":")[-1]
 
     assets: list[dict] = []
     for i, f in enumerate(raw.files):
         kind = f.kind or (out_kind if store.kind_for_ext(f.ext) == "file" else store.kind_for_ext(f.ext))
-        base = name or f.name or _name_from_prompt(prompt, kind)
+        base = name or f.name
+        if kind == "mesh" and (not base or base == "mesh"):
+            if img_name:
+                base = f"{Path(img_name).stem}_{ep_short}"
+            else:
+                base = _name_from_prompt(prompt, kind)
+        elif not base:
+            base = _name_from_prompt(prompt, kind)
         assets.append(store.create_from_bytes(
             f.data, ext=f.ext, kind=kind,
             name=base if len(raw.files) == 1 else f"{base}_{i + 1}",
@@ -123,7 +133,9 @@ def invoke(
                 "prompt": prompt[:2000] if prompt else "",
                 "negative_prompt": negative_prompt[:500] if negative_prompt else "",
                 "params": {k: v for k, v in req.params.items() if isinstance(v, (str, int, float, bool))},
-                "model": raw.model,
+                "model": raw.model or ep_short,
+                "input_image_name": img_name,
+                "input_image_id": img_id,
             }.items() if v},
         ))
 
@@ -131,6 +143,38 @@ def invoke(
         ok=True, endpoint=endpoint["id"], capability=capability, text=raw.text, assets=assets,
         data=raw.data, duration_ms=round((time.perf_counter() - t0) * 1000, 1),
     )
+
+
+def _resolve_input_image_meta(image: Any, parents: list[str]) -> tuple[str, str]:
+    if isinstance(image, dict):
+        img_id = str(image.get("id") or "")
+        if img_id:
+            rec = store.get(img_id)
+            if rec:
+                if rec.get("kind") == "image":
+                    tag_set = {str(t).lower() for t in (rec.get("tags") or [])}
+                    if not ({"extracted", "pbr-texture"} & tag_set):
+                        anc_name, anc_id = store.resolve_input_image(rec.get("parents") or [], rec.get("meta"))
+                        if anc_name and not (set(rec.get("tags") or []) & {"prepped", "3d-input"}):
+                            pass
+                        # Walk lineage if this prepped image came from a root reference image
+                        root_name, root_id = store.resolve_input_image([img_id], None)
+                        if root_name:
+                            return root_name, root_id or img_id
+                return store._display_image_filename(rec), rec["id"]
+        nm = str(image.get("name") or "").strip()
+        if nm:
+            ext = str(image.get("ext") or "").lstrip(".")
+            if ext and not nm.lower().endswith(f".{ext.lower()}"):
+                nm = f"{nm}.{ext}"
+            return nm, img_id
+    elif isinstance(image, str) and image and not image.startswith("data:"):
+        rec = store.get(image)
+        if rec:
+            return store._display_image_filename(rec), rec["id"]
+        if len(image) < 260:
+            return Path(image).name, ""
+    return store.resolve_input_image(parents, None)
 
 
 def _name_from_prompt(prompt: str, kind: str) -> str:

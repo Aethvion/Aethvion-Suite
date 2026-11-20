@@ -55,6 +55,8 @@ class ThreeDGenerationRequest(BaseModel):
     texture_resolution: Optional[int] = None
     steps: Optional[int] = None
     extra_params: Optional[Dict[str, Any]] = None
+    output_name: Optional[str] = None
+    input_image_name: Optional[str] = None
     source: str = "3d_studio"
 
 
@@ -68,17 +70,22 @@ class ThreeDTextureRequest(BaseModel):
     remesh: bool = True
     decimation_target: int = 40000
     seed: Optional[int] = None
+    output_name: Optional[str] = None
+    input_image_name: Optional[str] = None
     source: str = "3d_studio"
 
 class ThreeDAssetResponse(BaseModel):
     id: str
+    asset_id: Optional[str] = None
     name: str
     url: str
+    thumbnail_url: Optional[str] = None
     path: str
     model: str
     format: str = "glb"
     size_bytes: int
     created_at: str
+    meta: Optional[Dict[str, Any]] = None
 
 class ThreeDGenerationResponse(BaseModel):
     success: bool
@@ -518,14 +525,53 @@ async def generate_3d_asset(req: ThreeDGenerationRequest):
             worker_usage=result_data.get("usage"),
             duration_ms=elapsed_ms,
         )
+        img_stem = Path(req.input_image_name).stem if req.input_image_name else ""
+        clean_name = (
+            (req.output_name or "").strip()
+            or (f"{img_stem}_{req.model}" if img_stem else "")
+            or (req.prompt[:60].strip() if req.prompt else f"3D {req.model}")
+        )
+        asset_id_out: Optional[str] = None
+        thumb_url_out: Optional[str] = None
+        meta_out: Optional[Dict[str, Any]] = None
+
+        if req.source != "automate-3d" and len(glb_bytes) >= 20 and glb_bytes[:4] == b"glTF":
+            try:
+                from core.assets import store  # noqa: PLC0415
+
+                rec = store.create_from_bytes(
+                    glb_bytes,
+                    ext="glb",
+                    kind="mesh",
+                    name=clean_name,
+                    source={"type": "3d_studio", "endpoint": f"3d:{req.model}", "model": req.model, "trace_id": trace_id},
+                    tags=[req.model, "textured" if textured_actual else "untextured"],
+                    meta={k: v for k, v in {
+                        "model": req.model,
+                        "prompt": req.prompt or "",
+                        "input_image_name": req.input_image_name or "",
+                        "textured": textured_actual,
+                        "workspace_rel": glb_subpath,
+                    }.items() if v not in ("", None)},
+                )
+                asset_id_out = rec["id"]
+                ver = int((rec.get("meta") or {}).get("thumb_version") or 1)
+                thumb_url_out = f"/api/assets/{rec['id']}/thumbnail?v={ver}"
+                meta_out = rec.get("meta")
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[{trace_id}] Asset store save skipped: {exc}")
+
         asset = ThreeDAssetResponse(
             id=trace_id,
-            name=req.prompt if req.prompt else f"3D {req.model}",
+            asset_id=asset_id_out,
+            name=clean_name,
             url=f"/api/3d/serve/{glb_subpath}",
+            thumbnail_url=thumb_url_out,
             path=str(path),
             model=req.model,
             size_bytes=path.stat().st_size,
             created_at=now.isoformat(),
+            meta=meta_out,
         )
         return ThreeDGenerationResponse(
             success=True,
@@ -620,14 +666,51 @@ async def texture_3d_asset(req: ThreeDTextureRequest):
             worker_usage=result_data.get("usage"),
             duration_ms=elapsed_ms,
         )
+        img_stem = Path(req.input_image_name).stem if req.input_image_name else ""
+        clean_name = (
+            (req.output_name or "").strip()
+            or (f"{img_stem}_{req.model}_textured" if img_stem else f"Textured {req.model}")
+        )
+        glb_bytes_tex = base64.b64decode(result_data["glb_base64"])
+        asset_id_out: Optional[str] = None
+        thumb_url_out: Optional[str] = None
+        meta_out: Optional[Dict[str, Any]] = None
+        if req.source != "automate-3d" and len(glb_bytes_tex) >= 20 and glb_bytes_tex[:4] == b"glTF":
+            try:
+                from core.assets import store  # noqa: PLC0415
+
+                rec = store.create_from_bytes(
+                    glb_bytes_tex,
+                    ext="glb",
+                    kind="mesh",
+                    name=clean_name,
+                    source={"type": "3d_studio", "endpoint": f"3d:{req.model}", "model": req.model, "trace_id": trace_id},
+                    tags=[req.model, "textured"],
+                    meta={k: v for k, v in {
+                        "model": req.model,
+                        "input_image_name": req.input_image_name or "",
+                        "textured": True,
+                        "workspace_rel": glb_subpath,
+                    }.items() if v not in ("", None)},
+                )
+                asset_id_out = rec["id"]
+                ver = int((rec.get("meta") or {}).get("thumb_version") or 1)
+                thumb_url_out = f"/api/assets/{rec['id']}/thumbnail?v={ver}"
+                meta_out = rec.get("meta")
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"[{trace_id}] Asset store save skipped: {exc}")
+
         asset = ThreeDAssetResponse(
             id=trace_id,
-            name=f"Textured {req.model}",
+            asset_id=asset_id_out,
+            name=clean_name,
             url=f"/api/3d/serve/{glb_subpath}",
+            thumbnail_url=thumb_url_out,
             path=str(path),
             model=req.model,
             size_bytes=path.stat().st_size,
             created_at=now.isoformat(),
+            meta=meta_out,
         )
         return ThreeDGenerationResponse(
             success=True,
@@ -642,62 +725,91 @@ async def texture_3d_asset(req: ThreeDTextureRequest):
         _GPU_3D_LOCK.release()
 
 @router.get("/history")
-async def get_3d_history(page: int = 1, limit: int = 10):
-    """
-    Get recent 3D generations with visual thumbnails.
-    """
-    workspace = get_workspace_manager()
-    outputs = workspace.list_outputs()
-    
-    # 1. Filter all GLBs in ThreeD domain
-    all_glbs = []
-    for f in outputs.get('files', []):
-        rel_path = f.get('path', '')
-        if f.get('domain') == 'ThreeD' and rel_path.endswith('.glb'):
-            all_glbs.append(f)
+async def get_3d_history(
+    page: int = 1,
+    limit: int = 30,
+    q: str = "",
+    textured: Optional[bool] = None,
+    rigged: Optional[bool] = None,
+    animated: Optional[bool] = None,
+    game_ready: Optional[bool] = None,
+):
+    """Get 3D generations across Asset Library & legacy workspace outputs with thumbnails + metadata."""
+    from core.assets import store  # noqa: PLC0415
+    from core.assets.asset_routes import _public  # noqa: PLC0415
 
-    # 2. Sort by creation (list_outputs is already sorted but we'll be safe)
-    all_glbs.sort(key=lambda x: x.get('created_at', ''), reverse=True)
-    
-    # 3. Paginate
-    start = (page - 1) * limit
-    end = start + limit
-    paged_glbs = all_glbs[start:end]
-    
-    history = []
-    for f in paged_glbs:
-        rel_path = f.get('path', '')
-        # remove "ThreeD/"
-        serve_path = rel_path[7:] if rel_path.startswith('ThreeD/') else rel_path
-        
-        ref_image_url = None
-        glp_path_obj = Path(rel_path)
-        ref_path = glp_path_obj.parent / "reference.png"
-        
-        # Check if reference.png exists in the workspace
-        full_ref_path = workspace.workspace_root / ref_path
-        if full_ref_path.exists():
-            # URL is relative to ThreeD domain
-            ref_serve_path = str(ref_path).replace('\\', '/')
-            if ref_serve_path.startswith('ThreeD/'):
-                ref_serve_path = ref_serve_path[7:]
-            ref_image_url = f"/api/3d/serve/{ref_serve_path}"
+    res = store.list_assets(
+        kind="mesh",
+        ext="glb",
+        query=q,
+        textured=textured,
+        rigged=rigged,
+        animated=animated,
+        game_ready=game_ready,
+        limit=500,
+    )
+    items: list[dict[str, Any]] = []
+    seen_traces: set[str] = set()
+    seen_rels: set[str] = set()
+    for rec in res["assets"]:
+        pub = _public(rec)
+        pub["asset_id"] = rec["id"]
+        src = rec.get("source") or {}
+        meta = rec.get("meta") or {}
+        if src.get("trace_id"):
+            seen_traces.add(str(src["trace_id"]))
+        if meta.get("workspace_rel"):
+            seen_rels.add(str(meta["workspace_rel"]))
+        items.append(pub)
 
-        history.append({
-            "id": f.get('trace_id') or 'unknown',
-            "name": f.get('filename'),
-            "url": f"/api/3d/serve/{serve_path}",
-            "thumbnail_url": ref_image_url,
-            "path": rel_path,
-            "size_bytes": f.get('size_bytes', 0),
-            "created_at": f.get('created_at')
-        })
-            
+    # Append legacy workspace ThreeD/*.glb files when no structured mesh boolean filter excludes them
+    has_struct_filter = any(v is not None for v in (textured, rigged, animated, game_ready))
+    if not has_struct_filter:
+        workspace = get_workspace_manager()
+        outputs = workspace.list_outputs()
+        q_low = q.strip().lower()
+        legacy_glbs = []
+        for f in outputs.get("files", []):
+            rel_path = f.get("path", "")
+            if f.get("domain") == "ThreeD" and rel_path.endswith(".glb"):
+                serve_path = rel_path[7:] if rel_path.startswith("ThreeD/") else rel_path
+                tid = f.get("trace_id") or "unknown"
+                if tid in seen_traces or serve_path in seen_rels:
+                    continue
+                fname = str(f.get("filename") or "")
+                if q_low and q_low not in fname.lower() and q_low not in tid.lower():
+                    continue
+                ref_path = Path(rel_path).parent / "reference.png"
+                ref_image_url = None
+                if (workspace.workspace_root / ref_path).exists():
+                    ref_serve = str(ref_path).replace("\\", "/")
+                    if ref_serve.startswith("ThreeD/"):
+                        ref_serve = ref_serve[7:]
+                    ref_image_url = f"/api/3d/serve/{ref_serve}"
+                legacy_glbs.append({
+                    "id": tid,
+                    "asset_id": None,
+                    "name": fname,
+                    "ext": "glb",
+                    "url": f"/api/3d/serve/{serve_path}",
+                    "thumbnail_url": ref_image_url,
+                    "path": rel_path,
+                    "size_bytes": f.get("size_bytes", 0),
+                    "created_at": f.get("created_at") or "",
+                    "tags": [],
+                    "meta": {},
+                    "source": {"type": "workspace_legacy"},
+                })
+        items.extend(legacy_glbs)
+
+    items.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    start = max(0, (page - 1) * limit)
+    paged = items[start: start + max(1, limit)]
     return {
-        "assets": history,
-        "total": len(all_glbs),
+        "assets": paged,
+        "total": len(items),
         "page": page,
-        "limit": limit
+        "limit": limit,
     }
 
 @router.get("/serve/{filename:path}")

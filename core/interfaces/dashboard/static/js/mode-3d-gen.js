@@ -6,6 +6,13 @@
  */
 
 import { ThreeDViewer } from './3d-viewer.js';
+import {
+    escHtml,
+    getMeshInfo,
+    renderMeshBadgesHtml,
+    getThumbUrl,
+    uploadAssetThumbnail,
+} from './threed-asset-utils.js';
 
 (function () {
     'use strict';
@@ -15,7 +22,11 @@ import { ThreeDViewer } from './3d-viewer.js';
             currentMode: 'i23d', // 'i23d' or 't23d'
             generating: false,
             uploadedImage: null,
+            uploadedImageName: null,
             currentAsset: null,
+            historyQuery: '',
+            historyFilter: 'all',
+            historyTimer: null,
             gameProfiles: [],
             initialized: false,
             viewer: null
@@ -48,6 +59,15 @@ import { ThreeDViewer } from './3d-viewer.js';
                 container.addEventListener('viewer-loaded', (e) => {
                     if (overlay) overlay.style.display = 'none';
                     this.updateModelInfo(this.state.viewer);
+                    const cur = this.state.currentAsset;
+                    const assetId = cur && (cur.asset_id || cur.assetId || (String(cur.id || '').startsWith('ast_') ? cur.id : null));
+                    if (assetId && cur?.meta?.thumb_source !== 'webgl') {
+                        setTimeout(() => {
+                            if (this.state.currentAsset === cur) {
+                                this.captureCurrentThumbnail(false);
+                            }
+                        }, 450);
+                    }
                 });
                 container.addEventListener('viewer-error', (e) => {
                     if (overlay) overlay.style.display = 'none';
@@ -122,6 +142,35 @@ import { ThreeDViewer } from './3d-viewer.js';
                 });
             }
 
+            const btnSnapThumb = document.getElementById('ctrl-snap-thumb');
+            if (btnSnapThumb) {
+                btnSnapThumb.addEventListener('click', () => {
+                    this.captureCurrentThumbnail(true);
+                });
+            }
+
+            const historySearch = document.getElementById('tg-history-search');
+            if (historySearch) {
+                historySearch.addEventListener('input', (e) => {
+                    this.state.historyQuery = e.target.value || '';
+                    clearTimeout(this.state.historyTimer);
+                    this.state.historyTimer = setTimeout(() => this.loadHistory(), 180);
+                });
+            }
+
+            const historyFilters = document.getElementById('tg-history-filters');
+            if (historyFilters) {
+                historyFilters.addEventListener('click', (e) => {
+                    const chip = e.target.closest('.tg-fchip');
+                    if (!chip) return;
+                    this.state.historyFilter = chip.dataset.filter || 'all';
+                    historyFilters.querySelectorAll('.tg-fchip').forEach((b) => {
+                        b.classList.toggle('active', b === chip);
+                    });
+                    this.loadHistory();
+                });
+            }
+
             // Model-specific settings visibility & enablement
             ['tg-model-select', 'tg-textured', 'tg-hy-remesh'].forEach(id => {
                 const el = document.getElementById(id);
@@ -193,22 +242,29 @@ import { ThreeDViewer } from './3d-viewer.js';
             const asset = this.state.currentAsset;
             if (!asset?.url) return;
             const profileId = document.getElementById('tg-game-profile')?.value || 'unity_urp_character';
+            const customName = document.getElementById('tg-output-name')?.value?.trim() || null;
+            const libAssetId = asset.asset_id || asset.assetId || (typeof asset.id === 'string' && asset.id.startsWith('ast_') ? asset.id : null);
             this.updateGenUI(true);
             try {
-                const fetchRes = await fetch(asset.url);
-                if (!fetchRes.ok) throw new Error(`HTTP ${fetchRes.status}`);
-                const blob = await fetchRes.blob();
-                const b64 = await new Promise((resolve) => {
-                    const fr = new FileReader();
-                    fr.onload = () => resolve(fr.result);
-                    fr.readAsDataURL(blob);
-                });
+                let b64 = null;
+                if (!libAssetId) {
+                    const fetchRes = await fetch(asset.url);
+                    if (!fetchRes.ok) throw new Error(`HTTP ${fetchRes.status}`);
+                    const blob = await fetchRes.blob();
+                    b64 = await new Promise((resolve) => {
+                        const fr = new FileReader();
+                        fr.onload = () => resolve(fr.result);
+                        fr.readAsDataURL(blob);
+                    });
+                }
                 const res = await fetch('/api/rigging/apply-profile', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                        mesh_base64: b64,
+                        asset_id: libAssetId,
+                        mesh_base64: libAssetId ? null : b64,
                         name: asset.name || 'asset',
+                        output_name: customName,
                         profile_id: profileId,
                         pack_textures: true,
                     }),
@@ -218,10 +274,9 @@ import { ThreeDViewer } from './3d-viewer.js';
                 window.showToast?.(`Applied profile '${profileId}' (${data.report?.triangles?.toLocaleString()} tris)!`, 'success');
                 if (data.asset) {
                     this.showResult({
-                        id: data.asset.id,
+                        ...data.asset,
+                        asset_id: data.asset.id,
                         assetId: data.asset.id,
-                        name: data.asset.name,
-                        url: data.asset.url,
                     });
                 }
             } catch (e) {
@@ -236,9 +291,10 @@ import { ThreeDViewer } from './3d-viewer.js';
             if (!asset?.url) return;
             const isLibraryId = typeof asset.id === 'string' && asset.id.startsWith('ast_');
             const desc = {
-                assetId: asset.assetId || (isLibraryId ? asset.id : null),
+                assetId: asset.asset_id || asset.assetId || (isLibraryId ? asset.id : null),
                 url: asset.url,
                 name: asset.name || 'character',
+                asset,
             };
             window._pendingRiggingMesh = desc;
             if (typeof window.switchMainTab === 'function') {
@@ -376,6 +432,17 @@ import { ThreeDViewer } from './3d-viewer.js';
                 return;
             }
 
+            this.state.uploadedImageName = file.name || null;
+            const nameLbl = document.getElementById('tg-input-filename');
+            if (nameLbl) {
+                nameLbl.textContent = file.name ? `Source: ${file.name}` : '';
+                nameLbl.style.display = file.name ? 'block' : 'none';
+            }
+            const outInput = document.getElementById('tg-output-name');
+            if (outInput && !outInput.value.trim() && file.name) {
+                outInput.placeholder = `${file.name.replace(/\.[^/.]+$/, '')}_3d`;
+            }
+
             const reader = new FileReader();
             const preview = document.getElementById('tg-preview');
             
@@ -396,6 +463,7 @@ import { ThreeDViewer } from './3d-viewer.js';
             const textured = document.getElementById('tg-textured').checked;
             const pbr = Boolean(document.getElementById('tg-pbr')?.checked);
             const seed = document.getElementById('tg-seed').value;
+            const outputName = document.getElementById('tg-output-name')?.value?.trim() || null;
 
             if (this.state.currentMode === 'i23d' && !this.state.uploadedImage) {
                 window.showToast('Please upload a reference image.', 'warn');
@@ -414,6 +482,8 @@ import { ThreeDViewer } from './3d-viewer.js';
                     action: this.state.currentMode,
                     prompt: prompt,
                     input_image: this.state.uploadedImage,
+                    input_image_name: this.state.uploadedImageName || null,
+                    output_name: outputName,
                     model: model,
                     quality: quality,
                     textured: textured,
@@ -490,6 +560,11 @@ import { ThreeDViewer } from './3d-viewer.js';
             const rigBtn = document.getElementById('tg-open-rigging-btn');
             if (applyBtn) applyBtn.disabled = false;
             if (rigBtn) rigBtn.disabled = false;
+
+            const activeKey = asset.asset_id || asset.assetId || asset.id || '';
+            document.querySelectorAll('#tg-history-list .tg-asset-card').forEach((card) => {
+                card.classList.toggle('active', Boolean(activeKey && card.dataset.assetId === String(activeKey)));
+            });
             
             if (placeholder) placeholder.style.display = 'none';
             if (canvasRoot) canvasRoot.style.display = 'block';
@@ -502,39 +577,101 @@ import { ThreeDViewer } from './3d-viewer.js';
             this.loadHistory();
         },
 
+        async captureCurrentThumbnail(manual = false) {
+            const cur = this.state.currentAsset;
+            const assetId = cur && (cur.asset_id || cur.assetId || (String(cur.id || '').startsWith('ast_') ? cur.id : null));
+            if (!assetId || !this.state.viewer) {
+                if (manual) window.showToast('Load a saved 3D Asset Library model to capture an icon.', 'warn');
+                return;
+            }
+            const dataUrl = this.state.viewer.captureSnapshot(256);
+            if (!dataUrl) {
+                if (manual) window.showToast('Viewport snapshot failed.', 'error');
+                return;
+            }
+            const out = await uploadAssetThumbnail(assetId, dataUrl, 'webgl');
+            if (out) {
+                cur.meta = {
+                    ...(cur.meta || {}),
+                    thumb_source: 'webgl',
+                    thumb_version: out.asset?.meta?.thumb_version ?? ((cur.meta?.thumb_version || 0) + 1),
+                };
+                if (out.thumbnail_url) cur.thumbnail_url = out.thumbnail_url;
+                await this.loadHistory();
+                if (manual) window.showToast('Updated cached 3D model icon!', 'success');
+            }
+        },
+
         async loadHistory() {
             const list = document.getElementById('tg-history-list');
             if (!list) return;
 
             try {
-                const response = await fetch('/api/3d/history?page=1&limit=10');
+                const params = new URLSearchParams({ page: '1', limit: '30' });
+                const q = (this.state.historyQuery || '').trim();
+                if (q) params.set('q', q);
+                const flt = this.state.historyFilter;
+                if (flt === 'textured') params.set('textured', 'true');
+                else if (flt === 'rigged') params.set('rigged', 'true');
+                else if (flt === 'animated') params.set('animated', 'true');
+                else if (flt === 'game_ready') params.set('game_ready', 'true');
+
+                const response = await fetch(`/api/3d/history?${params.toString()}`);
                 const data = await response.json();
                 const assets = data.assets || [];
-                
+                const activeKey = String(
+                    this.state.currentAsset?.asset_id ||
+                    this.state.currentAsset?.assetId ||
+                    this.state.currentAsset?.id || ''
+                );
+
                 list.innerHTML = '';
                 assets.forEach(asset => {
+                    const cardKey = String(asset.asset_id || asset.id || '');
                     const card = document.createElement('div');
-                    card.className = 'tg-asset-card';
+                    card.className = `tg-asset-card${activeKey && cardKey === activeKey ? ' active' : ''}`;
+                    card.dataset.assetId = cardKey;
                     card.onclick = () => this.showResult(asset);
-                    
-                    const sizeMB = (asset.size_bytes / (1024 * 1024)).toFixed(1);
-                    const date = new Date(asset.created_at).toLocaleDateString();
-                    const thumbHtml = asset.thumbnail_url 
-                        ? `<img src="${asset.thumbnail_url}" alt="Preview" class="tg-asset-thumbnail">`
+
+                    const info = getMeshInfo(asset);
+                    const sizeMB = asset.size_bytes ? `${(asset.size_bytes / (1024 * 1024)).toFixed(1)} MB` : '';
+                    const date = asset.created_at ? new Date(asset.created_at).toLocaleDateString() : '';
+                    const thumbSrc = getThumbUrl(asset);
+                    const thumbHtml = thumbSrc
+                        ? `<img src="${escHtml(thumbSrc)}" alt="Preview" class="tg-asset-thumbnail" loading="lazy">`
                         : `<div class="tg-asset-placeholder"><i class="fas fa-cube"></i></div>`;
+                    const sourceHtml = info.inputImageName
+                        ? `<span class="tg-asset-source" title="Input image: ${escHtml(info.inputImageName)}">from ${escHtml(info.inputImageName)}</span>`
+                        : '';
+                    const badgesHtml = renderMeshBadgesHtml(asset, {
+                        badgeClass: 'tg-mbadge',
+                        maxBadges: 4,
+                        showUntextured: true,
+                    });
 
                     card.innerHTML = `
                         <div class="tg-asset-thumb">${thumbHtml}</div>
                         <div class="tg-asset-info">
-                            <span class="tg-asset-name">${asset.name || 'Generated Mesh'}</span>
-                            <span class="tg-asset-meta">${date} • ${sizeMB} MB</span>
+                            <span class="tg-asset-name" title="${escHtml(asset.name || 'Generated Mesh')}">${escHtml(asset.name || 'Generated Mesh')}</span>
+                            ${sourceHtml}
+                            <div class="tg-asset-badges">${badgesHtml}</div>
+                            <span class="tg-asset-meta">${escHtml([date, sizeMB].filter(Boolean).join(' • '))}</span>
                         </div>
                     `;
+                    const imgEl = card.querySelector('.tg-asset-thumbnail');
+                    if (imgEl) {
+                        imgEl.addEventListener('error', () => {
+                            imgEl.replaceWith(Object.assign(document.createElement('div'), {
+                                className: 'tg-asset-placeholder',
+                                innerHTML: '<i class="fas fa-cube"></i>',
+                            }));
+                        });
+                    }
                     list.appendChild(card);
                 });
 
                 if (assets.length === 0) {
-                    list.innerHTML = '<div style="text-align:center; padding:2rem; color:var(--text-tertiary); font-size:0.8rem;">No recent generations</div>';
+                    list.innerHTML = '<div style="text-align:center; padding:2rem; color:var(--text-tertiary); font-size:0.8rem;">No matching 3D models</div>';
                 }
             } catch (e) {
                 console.error('[Mode3DGen] History load failed:', e);

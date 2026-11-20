@@ -9,6 +9,14 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import {
+    getMeshInfo,
+    renderMeshBadgesHtml,
+    matchesMeshFilter,
+    getThumbUrl,
+    captureRendererThumbnail,
+    uploadAssetThumbnail,
+} from './threed-asset-utils.js';
 
 (function () {
     'use strict';
@@ -198,6 +206,12 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
             wireframe: false,
             opacity: 1.0,
             viewportMode: 'view', // 'view' | 'pose' | 'edit_bones' | 'weight_paint'
+            assetCatalog: [],
+            assetSearch: '',
+            assetFilter: 'all',
+            loadedAssetName: '',
+            currentAssetMeta: null,
+            thumbCaptureTimer: null,
             currentAssetId: null,
             currentMeshBase64: null,
             currentUrl: null,
@@ -388,8 +402,28 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
             };
 
             on('rg-refresh-assets', 'click', () => this.loadAssetList());
-            on('rg-asset-select', 'change', (e) => {
-                if (e.target.value) this.loadMeshFromDescriptor({ assetId: e.target.value });
+            on('rg-asset-search', 'input', (e) => {
+                this.state.assetSearch = e.target.value || '';
+                this.renderAssetList();
+            });
+            const filtersEl = document.getElementById('rg-asset-filters');
+            if (filtersEl) {
+                filtersEl.addEventListener('click', (e) => {
+                    const btn = e.target.closest('.rg-fchip');
+                    if (!btn) return;
+                    this.state.assetFilter = btn.dataset.filter || 'all';
+                    filtersEl.querySelectorAll('.rg-fchip').forEach((b) => {
+                        b.classList.toggle('active', b === btn);
+                    });
+                    this.renderAssetList();
+                });
+            }
+            on('rg-rename-asset', 'click', () => this.renameCurrentAsset());
+            on('rg-output-name', 'keydown', (e) => {
+                if (e.key === 'Enter' && this.state.currentAssetId) {
+                    e.preventDefault();
+                    this.renameCurrentAsset();
+                }
             });
 
             const dz = document.getElementById('rg-dropzone');
@@ -466,6 +500,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
             on('rg-btn-reset-pose', 'click', () => this.resetAllBones());
             on('rg-btn-reset-cam', 'click', () => this.fitCameraToModel());
+            on('rg-btn-snap-thumb', 'click', () => this.captureAndUploadCurrentThumbnail(true));
 
             // Timeline & MMD controls
             on('rg-anim-select', 'change', (e) => this.playClipByIndex(parseInt(e.target.value, 10), false));
@@ -728,25 +763,134 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
         },
 
         async loadAssetList() {
-            const sel = document.getElementById('rg-asset-select');
-            if (!sel) return;
+            const listEl = document.getElementById('rg-asset-list');
             try {
-                const res = await fetch('/api/assets?kind=mesh&limit=80');
+                const res = await fetch('/api/assets?kind=mesh&limit=150');
                 if (!res.ok) return;
                 const data = await res.json();
-                const assets = data.assets || [];
-                const cur = sel.value;
-                sel.innerHTML = '<option value="">Select a 3D mesh from Assets...</option>';
-                assets.forEach((a) => {
-                    const opt = document.createElement('option');
-                    opt.value = a.id;
-                    const ext = a.ext ? `.${a.ext}` : '';
-                    opt.textContent = `${a.name || a.id}${ext}`;
-                    sel.appendChild(opt);
-                });
-                if (cur) sel.value = cur;
+                this.state.assetCatalog = data.assets || [];
+                this.renderAssetList();
             } catch (e) {
                 console.warn('[ModeRigging] Asset list failed:', e);
+                if (listEl) listEl.innerHTML = '<div class="rg-asset-empty">Could not load 3D assets.</div>';
+            }
+        },
+
+        renderAssetList() {
+            const listEl = document.getElementById('rg-asset-list');
+            if (!listEl) return;
+            const items = (this.state.assetCatalog || []).filter((a) =>
+                matchesMeshFilter(a, this.state.assetSearch, this.state.assetFilter)
+            );
+            if (!items.length) {
+                listEl.innerHTML = '<div class="rg-asset-empty">No 3D models match your filter.</div>';
+                return;
+            }
+            listEl.innerHTML = '';
+            items.forEach((a) => {
+                const info = getMeshInfo(a);
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = `rg-asset-card${a.id === this.state.currentAssetId ? ' active' : ''}`;
+                btn.dataset.assetId = a.id;
+
+                const subText = info.inputImageName
+                    ? `from ${info.inputImageName}`
+                    : (info.model || a.source || `${info.format} mesh`);
+                const thumbUrl = getThumbUrl(a);
+                const badgesHtml = renderMeshBadgesHtml(a, {
+                    badgeClass: 'rg-mbadge',
+                    maxBadges: 4,
+                    showUntextured: true,
+                });
+
+                btn.innerHTML = `
+                    <img class="rg-card-thumb" src="${escHtml(thumbUrl)}" alt="" loading="lazy">
+                    <div class="rg-card-body">
+                        <div class="rg-card-title" title="${escHtml(a.name || a.id)}">${escHtml(a.name || a.id)}</div>
+                        <div class="rg-card-sub" title="${escHtml(subText)}">${escHtml(subText)}</div>
+                        <div class="rg-meta-badges">${badgesHtml}</div>
+                    </div>
+                `;
+                btn.addEventListener('click', () => {
+                    this.loadMeshFromDescriptor({ assetId: a.id, name: a.name || a.id, asset: a });
+                });
+                listEl.appendChild(btn);
+            });
+        },
+
+        getCustomOutputName() {
+            const input = document.getElementById('rg-output-name');
+            const val = input ? input.value.trim() : '';
+            if (!val || val === this.state.loadedAssetName) return null;
+            return val;
+        },
+
+        async renameCurrentAsset() {
+            const assetId = this.state.currentAssetId;
+            if (!assetId) return;
+            const input = document.getElementById('rg-output-name');
+            const nextName = input ? input.value.trim() : '';
+            if (!nextName) {
+                window.showToast?.('Enter a non-empty model name.', 'warn');
+                return;
+            }
+            try {
+                const res = await fetch(`/api/assets/${encodeURIComponent(assetId)}`, {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: nextName }),
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || 'Rename failed');
+                const updated = data.asset;
+                this.state.currentName = updated.name;
+                this.state.loadedAssetName = updated.name;
+                this.state.currentAssetMeta = updated.meta || this.state.currentAssetMeta;
+                const idx = this.state.assetCatalog.findIndex((x) => x.id === assetId);
+                if (idx >= 0) this.state.assetCatalog[idx] = updated;
+                this.renderAssetList();
+                window.showToast?.(`Renamed model to '${updated.name}'.`, 'success');
+            } catch (err) {
+                window.showToast?.(`Rename failed: ${err.message}`, 'error');
+            }
+        },
+
+        scheduleAutoThumbCapture(assetId) {
+            if (this.state.thumbCaptureTimer) {
+                clearTimeout(this.state.thumbCaptureTimer);
+            }
+            this.state.thumbCaptureTimer = setTimeout(() => {
+                if (this.state.currentAssetId === assetId && this.state.modelRoot) {
+                    this.captureAndUploadCurrentThumbnail(false);
+                }
+            }, 450);
+        },
+
+        async captureAndUploadCurrentThumbnail(manual = false) {
+            const s = this.state;
+            if (!s.currentAssetId || !s.renderer || !s.scene || !s.camera || !s.modelRoot) {
+                if (manual) window.showToast?.('Load a saved Asset Library 3D model first.', 'warn');
+                return;
+            }
+            const helpers = [s.skeletonHelper, s.boneEditGroup, s.brushCursor, s.transformControls].filter(Boolean);
+            const prevVis = helpers.map((h) => h.visible);
+            let dataUrl = null;
+            try {
+                helpers.forEach((h) => { h.visible = false; });
+                dataUrl = captureRendererThumbnail(s.renderer, s.scene, s.camera, 256);
+            } finally {
+                helpers.forEach((h, i) => { h.visible = prevVis[i]; });
+                s.renderer.render(s.scene, s.camera);
+            }
+            if (!dataUrl) return;
+            const out = await uploadAssetThumbnail(s.currentAssetId, dataUrl, 'webgl');
+            if (out && out.asset) {
+                const idx = s.assetCatalog.findIndex((x) => x.id === s.currentAssetId);
+                if (idx >= 0) s.assetCatalog[idx] = out.asset;
+                s.currentAssetMeta = out.asset.meta || s.currentAssetMeta;
+                this.renderAssetList();
+                if (manual) window.showToast?.('Updated cached 3D model icon!', 'success');
             }
         },
 
@@ -791,15 +935,24 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
                     meshBase64 = 'data:model/gltf-binary;base64,' + arrayBufferToBase64(ab);
                 }
 
+                const foundAsset = desc.asset || (assetId ? this.state.assetCatalog.find((x) => x.id === assetId) : null);
                 this.state.currentAssetId = assetId;
                 this.state.currentMeshBase64 = meshBase64;
                 this.state.currentUrl = url;
-                this.state.currentName = name;
+                this.state.currentName = foundAsset?.name || name;
+                this.state.loadedAssetName = foundAsset?.name || name;
+                this.state.currentAssetMeta = foundAsset?.meta || null;
 
-                if (assetId) {
-                    const sel = document.getElementById('rg-asset-select');
-                    if (sel) sel.value = assetId;
-                }
+                const nameInput = document.getElementById('rg-output-name');
+                if (nameInput) nameInput.value = this.state.loadedAssetName;
+                const renameBtn = document.getElementById('rg-rename-asset');
+                if (renameBtn) renameBtn.disabled = !assetId;
+                const snapBtn = document.getElementById('rg-btn-snap-thumb');
+                if (snapBtn) snapBtn.disabled = !assetId;
+
+                document.querySelectorAll('#rg-asset-list .rg-asset-card').forEach((card) => {
+                    card.classList.toggle('active', Boolean(assetId && card.dataset.assetId === assetId));
+                });
 
                 const inspectRes = await fetch('/api/rigging/inspect', {
                     method: 'POST',
@@ -820,6 +973,10 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
                 const gltfSource = url || meshBase64;
                 await this.loadIntoViewport(gltfSource, inspectData, Boolean(preserveMode));
+
+                if (assetId && this.state.currentAssetMeta?.thumb_source !== 'webgl') {
+                    this.scheduleAutoThumbCapture(assetId);
+                }
 
                 document.getElementById('rg-autorig-btn').disabled = false;
                 document.getElementById('rg-apply-profile-btn').disabled = false;
@@ -2094,6 +2251,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
                         asset_id: this.state.currentAssetId,
                         mesh_base64: this.state.currentAssetId ? null : this.state.currentMeshBase64,
                         name: this.state.currentName,
+                        output_name: bakeIntoGlb ? this.getCustomOutputName() : null,
                         vmd_base64: vmdBase64,
                         clip_name: clipName,
                         flip_z: flipZ,
@@ -2256,6 +2414,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
                         asset_id: this.state.currentAssetId,
                         mesh_base64: this.state.currentAssetId ? null : this.state.currentMeshBase64,
                         name: this.state.currentName,
+                        output_name: this.getCustomOutputName(),
                         engine,
                         bone_naming: boneNaming,
                         weight_mode: weightMode,
@@ -2294,6 +2453,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
                         asset_id: this.state.currentAssetId,
                         mesh_base64: this.state.currentAssetId ? null : this.state.currentMeshBase64,
                         name: this.state.currentName,
+                        output_name: this.getCustomOutputName(),
                         method,
                         smooth_iterations: 3,
                     }),
@@ -2349,6 +2509,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
                         asset_id: s.currentAssetId,
                         mesh_base64: s.currentAssetId ? null : s.currentMeshBase64,
                         name: s.currentName,
+                        output_name: this.getCustomOutputName(),
                         primitives,
                     }),
                 });
@@ -2388,6 +2549,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
                         asset_id: this.state.currentAssetId,
                         mesh_base64: this.state.currentAssetId ? null : this.state.currentMeshBase64,
                         name: this.state.currentName,
+                        output_name: this.getCustomOutputName(),
                         profile_id: profileId,
                         generate_lods: genLods,
                         export_fbx: expFbx,

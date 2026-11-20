@@ -12,9 +12,35 @@
     var KIND_ICONS = { image: 'fa-image', mesh: 'fa-cube', audio: 'fa-volume-high', video: 'fa-film',
                        text: 'fa-file-lines', json: 'fa-file-code', file: 'fa-file' };
 
-    var S = { kind: '', q: '', loadTicket: 0, total: 0, assets: [], selected: null,
+    var S = { kind: '', meshFilter: 'all', q: '', loadTicket: 0, total: 0, assets: [], selected: null, selectedAsset: null,
               endpoints: [], caps: [], cap: '', templates: [], viewer: null, editingId: null, testing: null };
     var inited = false;
+    var tdUtils = (typeof window !== 'undefined' && window.ThreeDAssetUtils) ? window.ThreeDAssetUtils : null;
+
+    function getMeshInfoSafe(a) {
+        if (tdUtils && tdUtils.getMeshInfo) return tdUtils.getMeshInfo(a);
+        var meta = (a && a.meta) || {};
+        var mi = meta.mesh_info || {};
+        return {
+            textured: Boolean(mi.textured || mi.has_pbr),
+            hasPbr: Boolean(mi.has_pbr),
+            textureCount: Number(mi.texture_count || 0) || 0,
+            rigged: Boolean(mi.rigged || Number(mi.bone_count || 0) > 0),
+            boneCount: Number(mi.bone_count || 0) || 0,
+            animationCount: Number(mi.animation_count || 0) || 0,
+            animated: Boolean(mi.animated || Number(mi.animation_count || 0) > 0),
+            gameReady: Boolean(mi.game_ready || mi.profile_id),
+            profileId: mi.profile_id ? String(mi.profile_id) : '',
+            triangles: Number(mi.triangles || 0) || 0,
+            vertices: Number(mi.vertices || 0) || 0,
+            inputImageName: meta.input_image_name ? String(meta.input_image_name) : '',
+        };
+    }
+
+    function syncMeshFilterBar() {
+        var bar = $('al-mesh-filters');
+        if (bar) bar.style.display = (!S.kind || S.kind === 'mesh') ? '' : 'none';
+    }
 
     function $(id) { return document.getElementById(id); }
     function esc(s) {
@@ -59,11 +85,19 @@
 
     async function loadAssets(reset) {
         // Two refreshes can overlap (tab shown + filter click); only the newest one may render.
+        syncMeshFilterBar();
         var ticket = ++S.loadTicket;
         var offset = reset ? 0 : S.assets.length;
+        var effectiveKind = S.kind || (S.meshFilter !== 'all' ? 'mesh' : '');
         var url = '/api/assets?limit=' + PAGE + '&offset=' + offset +
-                  (S.kind ? '&kind=' + encodeURIComponent(S.kind) : '') +
+                  (effectiveKind ? '&kind=' + encodeURIComponent(effectiveKind) : '') +
                   (S.q ? '&q=' + encodeURIComponent(S.q) : '');
+        if (!S.kind || S.kind === 'mesh') {
+            if (S.meshFilter === 'textured') url += '&textured=true';
+            else if (S.meshFilter === 'rigged') url += '&rigged=true';
+            else if (S.meshFilter === 'animated') url += '&animated=true';
+            else if (S.meshFilter === 'game_ready') url += '&game_ready=true';
+        }
         var res = await api(url);
         if (ticket !== S.loadTicket) return;
         S.total = res.total;
@@ -74,16 +108,35 @@
     function renderGrid() {
         var grid = $('al-grid');
         grid.innerHTML = S.assets.map(function (a) {
-            var thumb = a.kind === 'image'
-                ? '<img loading="lazy" src="' + esc(a.url) + '" alt="">'
-                : '<i class="fas ' + (KIND_ICONS[a.kind] || 'fa-file') + '"></i>';
+            var thumb;
+            if (a.kind === 'image') {
+                thumb = '<img loading="lazy" src="' + esc(a.url) + '" alt="">';
+            } else if (a.kind === 'mesh') {
+                var mThumb = a.thumbnail_url || ('/api/assets/' + encodeURIComponent(a.id) + '/thumbnail');
+                thumb = '<img loading="lazy" src="' + esc(mThumb) + '" alt="">';
+            } else {
+                thumb = '<i class="fas ' + (KIND_ICONS[a.kind] || 'fa-file') + '"></i>';
+            }
             var src = a.source || {};
             var origin = src.endpoint || src.workflow_name || src.type || '';
+            var meshExtras = '';
+            if (a.kind === 'mesh') {
+                var info = getMeshInfoSafe(a);
+                if (info.inputImageName) {
+                    meshExtras += '<div class="al-card-sub-img" title="Input image: ' + esc(info.inputImageName) + '">from ' + esc(info.inputImageName) + '</div>';
+                }
+                if (tdUtils && tdUtils.renderMeshBadgesHtml) {
+                    meshExtras += '<div class="al-card-badges">' + tdUtils.renderMeshBadgesHtml(a, {
+                        badgeClass: 'al-mbadge', maxBadges: 4, showUntextured: true
+                    }) + '</div>';
+                }
+            }
             return '<button class="al-card' + (S.selected === a.id ? ' selected' : '') + '" data-asset="' + a.id + '">' +
                    '<div class="al-thumb">' + thumb + '</div>' +
                    '<div class="al-card-meta">' +
                    '<div class="al-card-name" title="' + esc(a.name) + '">' + esc(a.name) + '.' + esc(a.ext) + '</div>' +
                    '<div class="al-card-sub"><span>' + esc(origin) + '</span><span>' + esc(fmtDate(a.created_at)) + '</span></div>' +
+                   meshExtras +
                    '</div></button>';
         }).join('');
         $('al-empty').style.display = S.assets.length ? 'none' : '';
@@ -100,6 +153,7 @@
     function closeDetail() {
         disposeViewer();
         S.selected = null;
+        S.selectedAsset = null;
         $('al-detail').style.display = 'none';
         $('al-detail').innerHTML = '';
         renderGrid();
@@ -112,15 +166,46 @@
                '<em>' + esc((a.source || {}).endpoint || a.kind) + '</em></button>';
     }
 
+    async function captureAndUploadDetailThumb(a, manual) {
+        if (!a || !S.viewer || typeof S.viewer.captureSnapshot !== 'function') {
+            if (manual) toast('3D preview not ready yet.', true);
+            return;
+        }
+        var dataUrl = S.viewer.captureSnapshot(256);
+        if (!dataUrl) {
+            if (manual) toast('Could not capture 3D viewport icon.', true);
+            return;
+        }
+        var b64 = dataUrl.indexOf(',') >= 0 ? dataUrl.split(',')[1] : dataUrl;
+        try {
+            var res = await api('/api/assets/' + encodeURIComponent(a.id) + '/thumbnail', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ image_base64: b64, source: 'webgl' }),
+            });
+            var updated = res.asset;
+            if (updated) {
+                S.assets = S.assets.map(function (x) { return x.id === a.id ? updated : x; });
+                if (S.selected === a.id) S.selectedAsset = updated;
+                renderGrid();
+            }
+            if (manual) toast('Updated cached 3D model icon');
+        } catch (err) {
+            if (manual) toast(err.message, true);
+        }
+    }
+
     async function openDetail(id) {
         var res;
         try { res = await api('/api/assets/' + encodeURIComponent(id)); }
         catch (e) { toast(e.message, true); return; }
         disposeViewer();
         S.selected = id;
-        renderGrid();
 
         var a = res.asset, src = a.source || {}, meta = a.meta || {};
+        S.selectedAsset = a;
+        renderGrid();
+
         var preview = '';
         if (a.kind === 'image')      preview = '<img src="' + esc(a.url) + '" alt="">';
         else if (a.kind === 'audio') preview = '<audio controls src="' + esc(a.url) + '"></audio>';
@@ -128,16 +213,29 @@
         else if (a.kind === 'mesh')  preview = '<div class="al-viewer" id="al-viewer"><div class="al-viewer-note">Loading 3D preview…</div></div>';
         else if (a.kind === 'text' || a.kind === 'json') preview = '<pre id="al-text-preview">Loading…</pre>';
 
+        var meshProps = [];
+        if (a.kind === 'mesh') {
+            var info = getMeshInfoSafe(a);
+            meshProps = [
+                ['Input Image', info.inputImageName || meta.input_image_name || ''],
+                ['Triangles', info.triangles ? info.triangles.toLocaleString() + ' tris' + (info.vertices ? ' / ' + info.vertices.toLocaleString() + ' verts' : '') : ''],
+                ['Textured', info.hasPbr ? 'PBR (' + (info.textureCount || 1) + ')' : (info.textured ? 'Yes (' + (info.textureCount || 1) + ')' : 'No')],
+                ['Rigged', info.rigged ? 'Yes (' + (info.boneCount || '?') + ' bones)' : 'No'],
+                ['Animations', info.animationCount > 0 ? info.animationCount + ' clip(s)' : ''],
+                ['Game Profile', info.profileId || (info.gameReady ? 'Game-Ready' : '')],
+            ];
+        }
+
         var props = [
             ['Kind', a.kind + ' · .' + a.ext + ' · ' + fmtSize(a.size_bytes)],
             ['Created', fmtDate(a.created_at)],
-            ['Model', src.endpoint || ''],
+            ['Model', src.endpoint || meta.model || ''],
             ['Step', src.capability || ''],
             ['Workflow', src.workflow_name ? src.workflow_name + (src.node_label ? ' → ' + src.node_label : '') : ''],
             ['Run', src.run_id || ''],
             ['Exported to', meta.exported_to || ''],
             ['ID', a.id],
-        ].filter(function (p) { return p[1]; })
+        ].concat(meshProps).filter(function (p) { return p[1]; })
          .map(function (p) { return '<dt>' + esc(p[0]) + '</dt><dd>' + esc(p[1]) + '</dd>'; }).join('');
 
         var chain = res.ancestors.slice().reverse().map(function (x) { return lineageItem(x, false); })
@@ -145,6 +243,7 @@
             .concat(res.descendants.map(function (x) { return lineageItem(x, false); }))
             .join('<div class="al-lin-arrow"><i class="fas fa-arrow-down"></i></div>');
 
+        var canSnap = a.kind === 'mesh' && (a.ext === 'glb' || a.ext === 'gltf');
         var el = $('al-detail');
         el.innerHTML =
             '<div class="al-detail-hdr"><div><h3>' + esc(a.name) + '.' + esc(a.ext) + '</h3></div>' +
@@ -152,6 +251,9 @@
             (preview ? '<div class="al-preview">' + preview + '</div>' : '') +
             '<div class="al-actions">' +
             '<a class="al-btn" href="' + esc(a.url) + '?download=true"><i class="fas fa-download"></i> Download</a>' +
+            '<button class="al-btn" data-act="rename"><i class="fas fa-pen"></i> Rename</button>' +
+            (canSnap ? '<button class="al-btn" data-act="snap"><i class="fas fa-image"></i> Snap Icon</button>' : '') +
+            (a.kind === 'mesh' ? '<button class="al-btn" data-act="rig"><i class="fas fa-person-rays"></i> Open in Rigging</button>' : '') +
             '<button class="al-btn" data-act="export"><i class="fas fa-file-export"></i> Export to folder</button>' +
             '<button class="al-btn" data-act="copy"><i class="fas fa-copy"></i> Copy ID</button>' +
             '<button class="al-btn al-btn-danger" data-act="delete"><i class="fas fa-trash"></i></button>' +
@@ -170,8 +272,18 @@
         if (a.kind === 'mesh') {
             if (a.ext === 'glb' || a.ext === 'gltf') {
                 import('/static/js/3d-viewer.js').then(function (mod) {
-                    if (S.selected !== a.id || !$('al-viewer')) return;
-                    $('al-viewer').innerHTML = '';
+                    var viewerEl = $('al-viewer');
+                    if (S.selected !== a.id || !viewerEl) return;
+                    viewerEl.innerHTML = '';
+                    viewerEl.addEventListener('viewer-loaded', function () {
+                        if (!meta.thumb_source || meta.thumb_source !== 'webgl') {
+                            setTimeout(function () {
+                                if (S.selected === a.id && S.viewer) {
+                                    captureAndUploadDetailThumb(a, false);
+                                }
+                            }, 450);
+                        }
+                    }, { once: true });
                     S.viewer = new mod.ThreeDViewer('al-viewer');
                     S.viewer.loadModel(a.url);
                 }).catch(function (e) {
@@ -199,7 +311,34 @@
         try {
             if (act === 'close') { closeDetail(); }
             else if (act === 'copy') { await navigator.clipboard.writeText(id); toast('Asset ID copied'); }
-            else if (act === 'delete') {
+            else if (act === 'rename') {
+                var curName = (S.selectedAsset && S.selectedAsset.name) || '';
+                var nextName = window.prompt('New asset name (without extension):', curName);
+                if (!nextName || !nextName.trim()) return;
+                await api('/api/assets/' + encodeURIComponent(id), {
+                    method: 'PATCH',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: nextName.trim() }),
+                });
+                toast('Asset renamed');
+                await loadAssets(true);
+                openDetail(id);
+            } else if (act === 'snap') {
+                await captureAndUploadDetailThumb(S.selectedAsset, true);
+            } else if (act === 'rig') {
+                var a = S.selectedAsset;
+                if (!a) return;
+                var desc = { assetId: a.id, url: a.url, name: a.name, asset: a };
+                window._pendingRiggingMesh = desc;
+                if (typeof window.switchMainTab === 'function') {
+                    window.switchMainTab('rigging').then(function () {
+                        if (window.ModeRigging) {
+                            window._pendingRiggingMesh = null;
+                            window.ModeRigging.loadMeshFromDescriptor(desc);
+                        }
+                    });
+                }
+            } else if (act === 'delete') {
                 if (!window.confirm('Delete this asset permanently? The file is removed from the library.')) return;
                 await api('/api/assets/' + id, { method: 'DELETE' });
                 closeDetail(); await refreshAssets();
@@ -411,6 +550,22 @@
             S.kind = b.dataset.kind;
             refreshAssets();
         });
+        var meshFilters = $('al-mesh-filters');
+        if (meshFilters) {
+            meshFilters.addEventListener('click', function (e) {
+                var b = e.target.closest('[data-mf]');
+                if (!b) return;
+                S.meshFilter = b.dataset.mf || 'all';
+                meshFilters.querySelectorAll('.al-mf-chip').forEach(function (c) {
+                    c.classList.toggle('active', c === b);
+                });
+                loadAssets(true).catch(function (err) { toast(err.message, true); });
+            });
+        }
+        import('/static/js/threed-asset-utils.js').then(function (m) {
+            tdUtils = m;
+            if (S.assets && S.assets.length) renderGrid();
+        }).catch(function () { /* non-fatal fallback */ });
         var searchTimer = null;
         $('al-search').addEventListener('input', function (e) {
             clearTimeout(searchTimer);

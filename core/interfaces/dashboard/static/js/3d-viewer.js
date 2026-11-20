@@ -10,6 +10,7 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { Reflector } from 'three/addons/objects/Reflector.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { captureRendererThumbnail } from './threed-asset-utils.js';
 
 export class ThreeDViewer {
     constructor(containerOrId, options = {}) {
@@ -305,6 +306,12 @@ export class ThreeDViewer {
         this.controls.target.set(0, 0.4, 0);
         this.controls.update();
         this.requestRender();
+    }
+
+    captureSnapshot(size = 256) {
+        if (!this.renderer || !this.scene || !this.camera) return null;
+        if (this.controls) this.controls.update();
+        return captureRendererThumbnail(this.renderer, this.scene, this.camera, size);
     }
 
     onResize() {

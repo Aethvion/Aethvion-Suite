@@ -64,6 +64,7 @@ class AutoRigRequest(MeshPayloadRequest):
     bake_test_clips: bool = True
     export_fbx: bool = False
     smooth_iterations: int = 2
+    output_name: Optional[str] = None
     tags: Optional[List[str]] = None
 
 
@@ -71,11 +72,13 @@ class AutoWeightsRequest(MeshPayloadRequest):
     method: str = "geodesic"  # geodesic | capsule | smooth_only | blender_heat
     smooth_iterations: int = 3
     falloff: float = 4.0
+    output_name: Optional[str] = None
     tags: Optional[List[str]] = None
 
 
 class SaveWeightsRequest(MeshPayloadRequest):
     primitives: List[Dict[str, Any]]
+    output_name: Optional[str] = None
     tags: Optional[List[str]] = None
 
 
@@ -84,6 +87,7 @@ class LoadVmdRequest(MeshPayloadRequest):
     clip_name: Optional[str] = None
     flip_z: bool = False
     bake_into_glb: bool = False
+    output_name: Optional[str] = None
     tags: Optional[List[str]] = None
 
 
@@ -92,6 +96,7 @@ class ApplyProfileRequest(MeshPayloadRequest):
     generate_lods: bool = False
     export_fbx: bool = False
     pack_textures: bool = True
+    output_name: Optional[str] = None
     tags: Optional[List[str]] = None
 
 
@@ -330,11 +335,14 @@ async def autorig_mesh(req: AutoRigRequest):
 
     inspect_info = await asyncio.to_thread(inspect_rig_glb, rigged_bytes)
     stem = Path(base_name).stem or "character"
+    if stem.endswith("_rigged"):
+        stem = stem[:-7]
+    out_name = (req.output_name or "").strip() or f"{stem}_rigged"
     rec = store.create_from_bytes(
         rigged_bytes,
         ext="glb",
         kind="mesh",
-        name=f"{stem}_rigged",
+        name=out_name,
         source={"type": "rigging_studio", "engine": engine, "bone_naming": bone_naming},
         parents=[parent_id] if parent_id else [],
         tags=sorted(set(["rigged", "animated" if inspect_info["animations"] else "skeleton", engine] + list(req.tags or []))),
@@ -348,7 +356,7 @@ async def autorig_mesh(req: AutoRigRequest):
             fbx_bytes,
             ext="fbx",
             kind="mesh",
-            name=f"{stem}_rigged",
+            name=out_name,
             source={"type": "rigging_studio", "engine": engine, "bone_naming": bone_naming},
             parents=[rec["id"]],
             tags=["rigged", "fbx", engine],
@@ -413,11 +421,12 @@ async def auto_weight_mesh(req: AutoWeightsRequest):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    out_name = (req.output_name or "").strip() or f"{stem}_weighted"
     rec = store.create_from_bytes(
         weighted_bytes,
         ext="glb",
         kind="mesh",
-        name=f"{stem}_weighted",
+        name=out_name,
         source={"type": "rigging_studio", "action": "auto_weights", "method": method},
         parents=[parent_id] if parent_id else [],
         tags=sorted(set(["rigged", "weighted", method] + list(req.tags or []))),
@@ -447,11 +456,12 @@ async def save_painted_weights(req: SaveWeightsRequest):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
+    out_name = (req.output_name or "").strip() or f"{stem}_painted"
     rec = store.create_from_bytes(
         painted_bytes,
         ext="glb",
         kind="mesh",
-        name=f"{stem}_painted",
+        name=out_name,
         source={"type": "rigging_studio", "action": "weight_paint"},
         parents=[parent_id] if parent_id else [],
         tags=sorted(set(["rigged", "weight-painted"] + list(req.tags or []))),
@@ -491,11 +501,12 @@ async def load_vmd_motion(req: LoadVmdRequest):
 
         inspect_info = await asyncio.to_thread(inspect_rig_glb, baked_bytes)
         stem = Path(base_name).stem or "character"
+        out_name = (req.output_name or "").strip() or f"{stem}_mmd"
         rec = store.create_from_bytes(
             baked_bytes,
             ext="glb",
             kind="mesh",
-            name=f"{stem}_mmd",
+            name=out_name,
             source={"type": "rigging_studio", "action": "bake_vmd", "clip": clip_name},
             parents=[parent_id] if parent_id else [],
             tags=sorted(set(["rigged", "animated", "mmd", "vmd"] + list(req.tags or []))),
@@ -541,7 +552,7 @@ async def apply_game_profile(req: ApplyProfileRequest):
         raise HTTPException(404, f"Game profile {req.profile_id!r} not found")
 
     glb_bytes, parent_id, base_name = _load_mesh_input(req)
-    stem = Path(base_name).stem or "asset"
+    stem = (req.output_name or "").strip() or Path(base_name).stem or "asset"
     result = await asyncio.to_thread(
         process_game_ready_asset,
         glb_bytes,
@@ -558,16 +569,21 @@ async def apply_game_profile(req: ApplyProfileRequest):
 
     lod_refs: list[dict[str, Any]] = []
     primary_ref: Optional[dict[str, Any]] = None
+    custom_stem = (req.output_name or "").strip()
     for idx, (label, lod_bytes) in enumerate(result["lods"]):
+        if custom_stem:
+            lod_name = custom_stem if idx == 0 else f"{custom_stem}_{label}"
+        else:
+            lod_name = f"{stem}_{req.profile_id}" if idx == 0 else f"{stem}_{req.profile_id}_{label}"
         rec = store.create_from_bytes(
             lod_bytes,
             ext="glb",
             kind="mesh",
-            name=f"{stem}_{req.profile_id}" if idx == 0 else f"{stem}_{req.profile_id}_{label}",
+            name=lod_name,
             source=src_meta,
             parents=[parent_id] if parent_id else [],
             tags=common_tags + [label.lower()],
-            meta={"lod": label, "report": report} if idx == 0 else {"lod": label},
+            meta={"lod": label, "profile_id": req.profile_id, "report": report} if idx == 0 else {"lod": label, "profile_id": req.profile_id},
         )
         ref = store.asset_ref(rec)
         lod_refs.append({**ref, "lod": label})
@@ -580,7 +596,7 @@ async def apply_game_profile(req: ApplyProfileRequest):
             result["fbx_bytes"],
             ext="fbx",
             kind="mesh",
-            name=f"{stem}_{req.profile_id}",
+            name=custom_stem or f"{stem}_{req.profile_id}",
             source=src_meta,
             parents=[primary_ref["id"]],
             tags=common_tags + ["fbx"],

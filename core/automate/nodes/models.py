@@ -504,7 +504,9 @@ def mesh_normalize(node: dict, inputs: dict[str, Any], ctx) -> dict[str, Any]:
         return fail(ctx, node, f"Mesh normalization failed: {exc}", ports)
 
     parent = values.asset_id_of(mesh_val)
-    default_name = f"{Path(path).stem}_norm"
+    parent_rec = store.get(parent) if parent else None
+    parent_stem = (parent_rec or {}).get("name") or Path(path).stem
+    default_name = f"{parent_stem}_norm"
     rec = store.create_from_bytes(
         out_bytes,
         ext="glb",
@@ -767,7 +769,9 @@ def mesh_game_ready(node: dict, inputs: dict[str, Any], ctx) -> dict[str, Any]:
     export_fbx = p.get("export_fbx", False) is True
     pack_textures = p.get("pack_textures", True) is not False
 
-    stem = str(p.get("name", "") or Path(path).stem).strip() or "asset"
+    parent = values.asset_id_of(mesh_val)
+    parent_rec = store.get(parent) if parent else None
+    stem = str(p.get("name", "") or (parent_rec or {}).get("name") or Path(path).stem).strip() or "asset"
     raw_bytes = Path(path).read_bytes()
     try:
         res = process_game_ready_asset(
@@ -781,7 +785,6 @@ def mesh_game_ready(node: dict, inputs: dict[str, Any], ctx) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         return fail(ctx, node, f"Game-ready profile export failed: {exc}", ports)
 
-    parent = values.asset_id_of(mesh_val)
     base_tags = _tags(p.get("tags") or "game-ready")
     report = res["report"]
     tags_all = sorted(set(base_tags + [profile_id]))

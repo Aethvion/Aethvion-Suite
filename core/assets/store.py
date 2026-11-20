@@ -113,6 +113,160 @@ def _save(rec: dict) -> None:
         _load_all()[rec["id"]] = rec
 
 
+def thumb_path(asset_id: str) -> Path:
+    """Return cached PNG thumbnail path using current AGENTS/ASSETS_ROOT dynamically."""
+    return ASSETS_ROOT / "thumbs" / f"{asset_id}.png"
+
+
+def save_thumbnail(asset_id: str, png_bytes: bytes, *, source: str = "auto") -> Optional[dict]:
+    """Persist cached PNG thumbnail bytes and bump asset thumbnail metadata."""
+    with _lock:
+        rec = get(asset_id)
+        if not rec:
+            return None
+        tp = thumb_path(asset_id)
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = tp.with_suffix(".png.tmp")
+        tmp.write_bytes(png_bytes)
+        tmp.replace(tp)
+        rec = dict(rec)
+        meta = dict(rec.get("meta") or {})
+        meta["thumb_source"] = source
+        meta["thumb_version"] = int(meta.get("thumb_version") or 0) + 1
+        rec["meta"] = meta
+        _save(rec)
+        return rec
+
+
+def _display_image_filename(rec: dict) -> str:
+    name = str(rec.get("name") or "").strip()
+    ext = str(rec.get("ext") or "").lstrip(".")
+    if name and ext and not name.lower().endswith(f".{ext.lower()}"):
+        return f"{name}.{ext}"
+    return name or (f"{rec['id']}.{ext}" if ext else rec["id"])
+
+
+def resolve_input_image(parents: Iterable[str], meta: Optional[dict] = None) -> tuple[str, str]:
+    """Walk lineage ancestors to find the originating input image (filename, asset_id)."""
+    allrecs = _load_all()
+    em = meta or {}
+    explicit_name = str(em.get("input_image_name") or "").strip()
+    explicit_id = str(em.get("input_image_id") or "").strip()
+
+    visited: set[str] = set()
+    queue = [p for p in (parents or []) if p]
+    inherited_from_mesh: tuple[str, str] | None = None
+    non_extracted_imgs: list[dict] = []
+    other_imgs: list[dict] = []
+
+    while queue:
+        pid = queue.pop(0)
+        if pid in visited:
+            continue
+        visited.add(pid)
+        anc = allrecs.get(pid)
+        if not anc:
+            continue
+        anc_meta = anc.get("meta") or {}
+        if not inherited_from_mesh and anc_meta.get("input_image_name"):
+            inherited_from_mesh = (
+                str(anc_meta["input_image_name"]),
+                str(anc_meta.get("input_image_id") or ""),
+            )
+        if anc.get("kind") == "image":
+            tag_set = {str(t).lower() for t in (anc.get("tags") or [])}
+            if {"extracted", "pbr-texture"} & tag_set:
+                other_imgs.append(anc)
+            else:
+                non_extracted_imgs.append(anc)
+        for gp in anc.get("parents") or []:
+            if gp and gp not in visited:
+                queue.append(gp)
+
+    chosen_img = non_extracted_imgs[-1] if non_extracted_imgs else (other_imgs[0] if other_imgs else None)
+    if explicit_name:
+        return explicit_name, (explicit_id or (chosen_img["id"] if chosen_img else ""))
+    if inherited_from_mesh:
+        return inherited_from_mesh[0], (inherited_from_mesh[1] or (chosen_img["id"] if chosen_img else ""))
+    if chosen_img is not None:
+        return _display_image_filename(chosen_img), chosen_img["id"]
+    return "", ""
+
+
+def enrich_mesh_record(
+    rec: dict,
+    data: Optional[bytes] = None,
+    *,
+    save: bool = True,
+    render_thumb: bool = False,
+) -> dict:
+    """Populate normalized 3D mesh metadata, input image lineage, and optional cached preview PNG."""
+    if rec.get("kind") != "mesh":
+        return rec
+    try:
+        from core.threed.mesh_thumbnail import inspect_mesh_metadata, render_glb_thumbnail  # noqa: PLC0415
+
+        meta = dict(rec.get("meta") or {})
+        img_name, img_id = resolve_input_image(rec.get("parents") or [], meta)
+        if img_name and not meta.get("input_image_name"):
+            meta["input_image_name"] = img_name
+        if img_id and not meta.get("input_image_id"):
+            meta["input_image_id"] = img_id
+
+        src = rec.get("source") or {}
+        if not meta.get("model"):
+            model_val = (
+                src.get("model")
+                or str(src.get("endpoint") or "").split(":")[-1]
+                or src.get("engine")
+                or meta.get("rig_engine")
+                or ""
+            )
+            if model_val:
+                meta["model"] = str(model_val)
+
+        raw = data
+        if raw is None and rec.get("path"):
+            p = Path(rec["path"])
+            if p.is_file():
+                raw = p.read_bytes()
+
+        mesh_info = inspect_mesh_metadata(
+            raw or b"",
+            ext=rec.get("ext", "glb"),
+            extra_meta=meta,
+            tags=rec.get("tags"),
+        )
+        meta["mesh_info"] = mesh_info
+        meta["textured"] = bool(mesh_info.get("textured"))
+
+        tags = set(rec.get("tags") or [])
+        if mesh_info.get("rigged"):
+            tags.add("rigged")
+        if mesh_info.get("animated"):
+            tags.add("animated")
+        rec["tags"] = sorted(t for t in tags if t)
+
+        if render_thumb and raw and len(raw) >= 20 and raw[:4] == b"glTF":
+            tp = thumb_path(rec["id"])
+            if not tp.is_file():
+                png = render_glb_thumbnail(raw)
+                if png:
+                    tp.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = tp.with_suffix(".png.tmp")
+                    tmp.write_bytes(png)
+                    tmp.replace(tp)
+                    meta["thumb_source"] = "software"
+                    meta["thumb_version"] = int(meta.get("thumb_version") or 0) + 1
+
+        rec["meta"] = meta
+        if save:
+            _save(rec)
+    except Exception:
+        pass
+    return rec
+
+
 def _new_id() -> str:
     return f"ast_{uuid.uuid4().hex[:12]}"
 
@@ -161,6 +315,8 @@ def create_from_bytes(
         "project":    project or "",
         "meta":       dict(meta or {}),
     }
+    if kind == "mesh":
+        enrich_mesh_record(rec, data, save=False, render_thumb=True)
     _save(rec)
     return rec
 
@@ -193,14 +349,24 @@ def list_assets(
     query: str = "",
     run_id: str = "",
     workflow_id: str = "",
+    textured: Optional[bool] = None,
+    rigged: Optional[bool] = None,
+    animated: Optional[bool] = None,
+    game_ready: Optional[bool] = None,
+    model: str = "",
+    ext: str = "",
     limit: int = 60,
     offset: int = 0,
 ) -> dict:
     """Return {"assets": [...], "total": n}, newest first."""
     q = query.strip().lower()
+    model_q = model.strip().lower()
+    ext_q = ext.strip().lower().lstrip(".")
     items = []
-    for rec in _load_all().values():
+    for rec in list(_load_all().values()):
         if kind and rec.get("kind") != kind:
+            continue
+        if ext_q and str(rec.get("ext") or "").lower() != ext_q:
             continue
         if tag and tag not in rec.get("tags", []):
             continue
@@ -211,11 +377,56 @@ def list_assets(
             continue
         if workflow_id and src.get("workflow_id") != workflow_id:
             continue
+
+        meta = rec.get("meta") or {}
+        if rec.get("kind") == "mesh" and not meta.get("mesh_info"):
+            rec = enrich_mesh_record(dict(rec), save=True, render_thumb=False)
+            meta = rec.get("meta") or {}
+        mi = meta.get("mesh_info") or {}
+
+        if textured is not None and bool(mi.get("textured", meta.get("textured", False))) != bool(textured):
+            continue
+        if rigged is not None and bool(mi.get("rigged", False)) != bool(rigged):
+            continue
+        if animated is not None and bool(mi.get("animated", False)) != bool(animated):
+            continue
+        if game_ready is not None and bool(mi.get("game_ready", False)) != bool(game_ready):
+            continue
+        if model_q:
+            m_hay = " ".join([
+                str(meta.get("model", "")),
+                str(src.get("endpoint", "")),
+                str(src.get("engine", "")),
+                " ".join(rec.get("tags", [])),
+            ]).lower()
+            if model_q not in m_hay:
+                continue
+
         if q:
+            status_words = []
+            if rec.get("kind") == "mesh":
+                status_words.append("textured" if mi.get("textured") else "untextured")
+                if mi.get("has_pbr"):
+                    status_words.append("pbr")
+                if mi.get("rigged"):
+                    status_words.append("rigged")
+                if mi.get("animated"):
+                    status_words.append("animated")
+                if mi.get("game_ready"):
+                    status_words.append("game-ready")
+                if mi.get("weight_painted"):
+                    status_words.append("weight-painted")
             hay = " ".join([
-                rec.get("name", ""), " ".join(rec.get("tags", [])),
-                str(src.get("endpoint", "")), str(src.get("workflow_name", "")),
-                str((rec.get("meta") or {}).get("prompt", "")),
+                rec.get("name", ""),
+                rec.get("ext", ""),
+                " ".join(rec.get("tags", [])),
+                str(src.get("endpoint", "")),
+                str(src.get("workflow_name", "")),
+                str(meta.get("prompt", "")),
+                str(meta.get("input_image_name", "")),
+                str(meta.get("model", "")),
+                str(mi.get("profile_id", "")),
+                " ".join(status_words),
             ]).lower()
             if q not in hay:
                 continue
@@ -288,6 +499,10 @@ def delete(asset_id: str) -> bool:
             Path(rec["path"]).unlink(missing_ok=True)
         except OSError:
             pass
+        try:
+            thumb_path(asset_id).unlink(missing_ok=True)
+        except OSError:
+            pass
         (_META_DIR / f"{asset_id}.json").unlink(missing_ok=True)
         _load_all().pop(asset_id, None)
         return True
@@ -317,7 +532,7 @@ def export(asset_id: str, target_dir: str | Path, filename: str = "", overwrite:
 
 def asset_ref(rec: dict) -> dict:
     """The compact value that flows between workflow nodes for an asset."""
-    return {
+    ref = {
         "__asset__": True,
         "id":   rec["id"],
         "kind": rec["kind"],
@@ -327,3 +542,9 @@ def asset_ref(rec: dict) -> dict:
         "path": rec["path"],
         "url":  f"/api/assets/{rec['id']}/file",
     }
+    if rec.get("kind") == "image":
+        ref["thumbnail_url"] = f"/api/assets/{rec['id']}/file"
+    elif rec.get("kind") == "mesh":
+        ver = int((rec.get("meta") or {}).get("thumb_version") or 1)
+        ref["thumbnail_url"] = f"/api/assets/{rec['id']}/thumbnail?v={ver}"
+    return ref
