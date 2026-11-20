@@ -192,6 +192,13 @@ def _is_enabled(inputs: dict, p: dict) -> bool:
 # image.kontext — local FLUX.1 Kontext instruction image edit pre-step
 
 _KONTEXT_PRESETS: dict[str, str] = {
+    "apose_3d_ready": (
+        "Re-pose this character into a clean full-body front-facing symmetrical A-pose standing straight "
+        "with arms extended slightly outward and legs slightly apart, keeping their exact original art style, "
+        "materials, textures, face, hair, outfit details, and colors unchanged. Remove dynamic props, weapons, "
+        "floating ribbons, and motion blur, and place them on a plain solid light gray background with even "
+        "neutral studio lighting ready for 3D model generation."
+    ),
     "clay_apose": (
         "Transform this character into a clean full-body 3D-printable matte clay figurine standing "
         "straight in a symmetrical A-pose on a small round base, arms extended slightly outward, "
@@ -229,13 +236,20 @@ def image_kontext(node: dict, inputs: dict[str, Any], ctx) -> dict[str, Any]:
             "error": "",
         }
 
-    preset = str(p.get("preset", "clay_apose") or "clay_apose").strip().lower()
+    preset = str(p.get("preset", "custom") or "custom").strip().lower()
     base_prompt = _KONTEXT_PRESETS.get(preset, "") if preset != "custom" else ""
     user_prompt = _text_in(inputs, p, "prompt")
+    if preset == "custom" and not user_prompt:
+        return fail(
+            ctx,
+            node,
+            "Edit Prompt is empty while Preset is 'custom'. Enter an Edit Prompt, wire one in, or select a 3D Prep Preset.",
+            ports,
+        )
     if base_prompt and user_prompt:
         final_prompt = f"{base_prompt} {user_prompt}"
     else:
-        final_prompt = user_prompt or base_prompt or _KONTEXT_PRESETS["clay_apose"]
+        final_prompt = user_prompt or base_prompt
 
     try:
         steps = int(p.get("steps", 24) or 24)

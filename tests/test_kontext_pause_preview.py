@@ -224,6 +224,59 @@ def test_image_kontext_bypass_and_edit(isolated_env, monkeypatch):
     assert res_custom["ok"], res_custom["node_errors"]
     assert calls[0]["prompt"] == "isolate armor on white studio background"
 
+    # 4) Node definition defaults preset to "custom" and includes "apose_3d_ready"
+    node_def = json.loads(Path("core/config/automate/nodes/image.kontext.json").read_text(encoding="utf-8"))
+    preset_prop = next(pr for pr in node_def["properties"] if pr["key"] == "preset")
+    assert preset_prop["default"] == "custom"
+    assert "apose_3d_ready" in preset_prop["options"]
+
+    # 5) Omitting preset defaults to custom -> sends exact prompt without clay prefix
+    calls.clear()
+    wf_default_custom = _wf(
+        [
+            _n("t", "trigger.manual"),
+            _n("img", "input.image", image=str(img_path)),
+            _n("kx", "image.kontext", enabled=True, prompt="stand in clean T-pose"),
+        ],
+        [_trig("kx"), _c("img", "image", "kx", "image")],
+    )
+    res_def = WorkflowExecutor(wf_default_custom).execute()
+    assert res_def["ok"], res_def["node_errors"]
+    assert calls[0]["prompt"] == "stand in clean T-pose"
+
+    # 6) Empty prompt under preset="custom" fails clearly instead of falling back to clay
+    calls.clear()
+    wf_empty_custom = _wf(
+        [
+            _n("t", "trigger.manual"),
+            _n("img", "input.image", image=str(img_path)),
+            _n("kx", "image.kontext", enabled=True, preset="custom", prompt=""),
+        ],
+        [_trig("kx"), _c("img", "image", "kx", "image")],
+    )
+    res_empty = WorkflowExecutor(wf_empty_custom).execute()
+    assert res_empty["ok"] is False
+    assert "custom" in res_empty["node_errors"]["kx"].lower()
+    assert calls == []
+
+    # 7) apose_3d_ready re-poses cleanly while preserving original look (no clay/figurine terms)
+    calls.clear()
+    wf_apose = _wf(
+        [
+            _n("t", "trigger.manual"),
+            _n("img", "input.image", image=str(img_path)),
+            _n("kx", "image.kontext", enabled=True, preset="apose_3d_ready"),
+        ],
+        [_trig("kx"), _c("img", "image", "kx", "image")],
+    )
+    res_apose = WorkflowExecutor(wf_apose).execute()
+    assert res_apose["ok"], res_apose["node_errors"]
+    p_apose = calls[0]["prompt"].lower()
+    assert "a-pose" in p_apose
+    assert "original art style" in p_apose
+    assert "clay" not in p_apose
+    assert "figurine" not in p_apose
+
 
 # 3. flow.pause gate node & route
 

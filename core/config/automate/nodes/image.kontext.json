@@ -73,8 +73,8 @@
       "key": "preset",
       "label": "3D Prep Preset",
       "type": "select",
-      "default": "clay_apose",
-      "options": ["clay_apose", "neutral_turnaround", "relight_studio", "custom"]
+      "default": "custom",
+      "options": ["custom", "apose_3d_ready", "clay_apose", "neutral_turnaround", "relight_studio"]
     },
     {
       "key": "prompt",
