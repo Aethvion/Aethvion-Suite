@@ -14,6 +14,8 @@ from typing import Any, Optional
 
 import numpy as np
 from scipy import sparse
+from scipy.sparse.csgraph import dijkstra
+from scipy.spatial import cKDTree
 
 from core.modelhub import glb
 
@@ -509,8 +511,8 @@ def estimate_humanoid_landmarks(glb_bytes: bytes) -> dict[str, Any]:
         "hips": [round(cx, 5), round(y0 + 0.51 * h, 5), round(hips_z, 5)],
         "spine": [round(cx, 5), round(y0 + 0.60 * h, 5), round(spine_z, 5)],
         "chest": [round(cx, 5), round(y0 + 0.73 * h, 5), round(chest_z, 5)],
-        "neck": [round(cx, 5), round(y0 + 0.835 * h, 5), round(neck_z, 5)],
-        "head": [round(cx, 5), round(y0 + 0.895 * h, 5), round(head_z, 5)],
+        "neck": [round(cx, 5), round(y0 + 0.825 * h, 5), round(neck_z, 5)],
+        "head": [round(cx, 5), round(y0 + 0.872 * h, 5), round(head_z, 5)],
         "head_top": [round(cx, 5), round(y0 + 0.99 * h, 5), round(head_z, 5)],
         "left_shoulder": [round(cx + shoulder_half, 5), round(y0 + 0.79 * h, 5), round(chest_z, 5)],
         "left_elbow": [round(cx + elbow_x, 5), round(l_ey, 5), round(arm_z_e, 5)],
@@ -598,14 +600,30 @@ def build_bone_specs(
     naming = BONE_CONVENTIONS.get(bone_naming, BONE_CONVENTIONS["unity_humanoid"])
     lm = _resolve_full_landmarks(landmarks, bmin_y=bmin_y, forward_sign=forward_sign)
     specs: list[dict[str, Any]] = []
+    uc_head = 0.5 * (lm["chest"] + lm["neck"])
+    cx_chest = float(lm["chest"][0])
+    cz_chest = float(lm["chest"][2])
+    collar_y = float(uc_head[1] + 0.30 * (lm["neck"][1] - uc_head[1]))
     for canonical, parent_c, head_k, tail_k in BONE_TREE:
         head = lm[head_k]
         tail = lm[tail_k]
         if canonical == "chest":
-            tail = 0.5 * (lm["chest"] + lm["neck"])
+            tail = uc_head
         elif canonical == "upper_chest":
-            head = 0.5 * (lm["chest"] + lm["neck"])
+            head = uc_head
             tail = lm["neck"]
+        elif canonical == "left_shoulder":
+            head = np.array([
+                cx_chest + 0.40 * (float(lm["left_shoulder"][0]) - cx_chest),
+                collar_y,
+                cz_chest,
+            ], dtype=np.float64)
+        elif canonical == "right_shoulder":
+            head = np.array([
+                cx_chest + 0.40 * (float(lm["right_shoulder"][0]) - cx_chest),
+                collar_y,
+                cz_chest,
+            ], dtype=np.float64)
         specs.append({
             "id": canonical,
             "canonical": canonical,
@@ -747,25 +765,46 @@ def _capsule_distances(pts: np.ndarray, bone_heads: np.ndarray, bone_tails: np.n
     return dists
 
 
-def _build_edge_adjacency(pts: np.ndarray, faces: np.ndarray) -> tuple[Optional[sparse.csr_matrix], Optional[np.ndarray]]:
-    """Build edge-length-weighted normalized vertex adjacency matrix from triangle faces."""
+def _weld_positions(pts: np.ndarray, char_h: float) -> tuple[np.ndarray, np.ndarray]:
+    """Weld coincident UV-seam vertices by quantized 3D position -> (unique_pts, orig_to_unique)."""
+    if len(pts) == 0:
+        return pts, np.zeros((0,), dtype=np.int64)
+    tol = max(1e-5, float(char_h) * 5e-5)
+    q = np.round(pts / tol).astype(np.int64)
+    _, u_idx, inv = np.unique(q, axis=0, return_index=True, return_inverse=True)
+    return pts[u_idx], inv
+
+
+def _build_edge_adjacency(
+    pts: np.ndarray,
+    faces: np.ndarray,
+) -> tuple[Optional[sparse.csr_matrix], Optional[np.ndarray], Optional[sparse.csr_matrix]]:
+    """Build edge-length-weighted normalized adjacency AND Euclidean edge-length CSR graph."""
     n_pts = len(pts)
     if n_pts == 0 or len(faces) == 0:
-        return None, None
-    valid = (faces[:, 0] < n_pts) & (faces[:, 1] < n_pts) & (faces[:, 2] < n_pts)
+        return None, None, None
+    valid = (
+        (faces[:, 0] < n_pts)
+        & (faces[:, 1] < n_pts)
+        & (faces[:, 2] < n_pts)
+        & (faces[:, 0] != faces[:, 1])
+        & (faces[:, 1] != faces[:, 2])
+        & (faces[:, 2] != faces[:, 0])
+    )
     f = faces[valid]
     if len(f) == 0:
-        return None, None
+        return None, None, None
     r = np.concatenate([f[:, 0], f[:, 1], f[:, 1], f[:, 2], f[:, 2], f[:, 0]])
     c = np.concatenate([f[:, 1], f[:, 0], f[:, 2], f[:, 1], f[:, 0], f[:, 2]])
-    elen = np.linalg.norm(pts[r] - pts[c], axis=1)
+    elen = np.maximum(np.linalg.norm(pts[r] - pts[c], axis=1), 1e-6)
     ew = 1.0 / np.maximum(elen, 1e-4)
     adj = sparse.coo_matrix((ew, (r, c)), shape=(n_pts, n_pts)).tocsr()
     deg = np.asarray(adj.sum(axis=1)).ravel()
     inv_deg = np.where(deg > 0, 1.0 / deg, 0.0)
     adj_norm = sparse.diags(inv_deg) @ adj
     has_nbr = (deg > 0)[:, None]
-    return adj_norm, has_nbr
+    len_graph = sparse.csr_matrix((elen, (r, c)), shape=(n_pts, n_pts))
+    return adj_norm, has_nbr, len_graph
 
 
 def _pack_top4_weights(weights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -804,28 +843,55 @@ def _infer_anatomical_frame(pts: np.ndarray, specs: list[dict[str, Any]]) -> dic
     cx = float(hips["head"][0])
     hips_y = float(hips["head"][1])
 
-    sh_l = spec_by_can.get("left_shoulder") or spec_by_can.get("left_upper_arm")
-    if sh_l is not None:
-        sh_l_x = float(sh_l["head"][0])
-        sh_y = float(sh_l["head"][1])
-        left_sign = 1.0 if (sh_l_x - cx) >= 0 else -1.0
-        sh_lat = abs(sh_l_x - cx) * 0.72
-    else:
-        left_sign = 1.0
-        sh_y = hips_y + 0.4
-        sh_lat = 0.12
-
     if len(pts):
         char_h = max(0.2, float(pts[:, 1].max() - pts[:, 1].min()))
     else:
         ys = [float(b["head"][1]) for b in specs] + [float(b["tail"][1]) for b in specs]
         char_h = max(0.2, (max(ys) - min(ys)) if ys else 1.75)
 
+    # Read shoulder lateral span from LeftUpperArm head (or LeftShoulder tail), never LeftShoulder head
+    ua_l = spec_by_can.get("left_upper_arm")
+    sh_l = spec_by_can.get("left_shoulder")
+    if ua_l is not None:
+        ua_l_x = float(ua_l["head"][0])
+        sh_y = float(ua_l["head"][1])
+        left_sign = 1.0 if (ua_l_x - cx) >= 0 else -1.0
+        sh_lat = max(abs(ua_l_x - cx), 0.08 * char_h)
+    elif sh_l is not None:
+        ua_l_x = float(sh_l["tail"][0])
+        sh_y = float(sh_l["tail"][1])
+        left_sign = 1.0 if (ua_l_x - cx) >= 0 else -1.0
+        sh_lat = max(abs(ua_l_x - cx), 0.08 * char_h)
+    else:
+        left_sign = 1.0
+        sh_y = hips_y + 0.30 * char_h
+        sh_lat = 0.10 * char_h
+
+    chest_b = spec_by_can.get("chest")
+    neck_b = spec_by_can.get("neck")
+    head_b = spec_by_can.get("head")
+    chest_y = float(chest_b["head"][1]) if chest_b is not None else (hips_y + 0.24 * char_h)
+    neck_y = float(neck_b["head"][1]) if neck_b is not None else (hips_y + 0.36 * char_h)
+    head_y = float(head_b["head"][1]) if head_b is not None else (hips_y + 0.44 * char_h)
+
+    l_hand = spec_by_can.get("left_hand") or spec_by_can.get("left_lower_arm")
+    r_hand = spec_by_can.get("right_hand") or spec_by_can.get("right_lower_arm")
+    hand_ys = []
+    if l_hand is not None:
+        hand_ys.append(float(l_hand["head"][1] if "hand" in str(l_hand.get("canonical")) else l_hand["tail"][1]))
+    if r_hand is not None:
+        hand_ys.append(float(r_hand["head"][1] if "hand" in str(r_hand.get("canonical")) else r_hand["tail"][1]))
+    wrist_y = min(hand_ys) if hand_ys else hips_y
+
     return {
         "cx": cx,
         "hips_y": hips_y,
+        "chest_y": chest_y,
+        "neck_y": neck_y,
+        "head_y": head_y,
         "sh_y": sh_y,
         "sh_lat": sh_lat,
+        "wrist_y": wrist_y,
         "left_sign": left_sign,
         "char_h": char_h,
     }
@@ -838,72 +904,106 @@ def _compute_skin_weights(
     *,
     weight_mode: str = "geodesic",
     smooth_iterations: int = 2,
-    falloff: float = 4.0,
+    falloff: float = 4.5,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Compute topology-aware geodesic or capsule skin weights, top-4 normalized."""
+    """Compute welded, topology-aware surface geodesic/capsule skin weights, top-4 normalized."""
     n_pts = len(pts)
     if n_pts == 0:
         return np.zeros((0, 4), dtype=np.uint16), np.zeros((0, 4), dtype=np.float32)
 
-    heads = np.array([b["head"] for b in specs], dtype=np.float64)
-    tails = np.array([b["tail"] for b in specs], dtype=np.float64)
-    dists = _capsule_distances(pts, heads, tails)
-
     frame = _infer_anatomical_frame(pts, specs)
     cx = frame["cx"]
     hips_y = frame["hips_y"]
+    chest_y = frame["chest_y"]
+    neck_y = frame["neck_y"]
+    head_y = frame["head_y"]
     sh_y = frame["sh_y"]
     sh_lat = frame["sh_lat"]
+    wrist_y = frame["wrist_y"]
     left_sign = frame["left_sign"]
     char_h = frame["char_h"]
-    mid_tol = 0.015 * char_h
+    mid_tol = 0.012 * char_h
 
-    x_rel = (pts[:, 0] - cx) * left_sign
-    y = pts[:, 1]
+    # Weld coincident UV-seam vertices so every seam partner always receives identical weights
+    u_pts, inv = _weld_positions(pts, char_h)
+    u_faces = inv[faces] if len(faces) else faces
+    n_u = len(u_pts)
+
+    heads = np.array([b["head"] for b in specs], dtype=np.float64)
+    tails = np.array([b["tail"] for b in specs], dtype=np.float64)
+    dists = _capsule_distances(u_pts, heads, tails)
+
+    x_rel = (u_pts[:, 0] - cx) * left_sign
+    y = u_pts[:, 1]
+    arm_low_y = min(wrist_y, hips_y) - 0.10 * char_h
 
     for bi, b in enumerate(specs):
         can = b.get("canonical")
         if not can:
-            # User custom accessory bones bind freely to nearby vertices without humanoid side locks
             continue
-        if can in _LEFT_ARM_BONES:
-            bad = (x_rel < -mid_tol) | (y < hips_y - 0.12 * char_h)
-            dists[bad, bi] += char_h * 1.5
-        elif can in _RIGHT_ARM_BONES:
-            bad = (x_rel > mid_tol) | (y < hips_y - 0.12 * char_h)
-            dists[bad, bi] += char_h * 1.5
+        if can in {"left_upper_arm", "left_lower_arm", "left_hand"}:
+            bad = (x_rel < sh_lat * 0.78) | (y < arm_low_y) | (y > neck_y + 0.04 * char_h)
+            dists[bad, bi] += char_h * 1.6
+        elif can in {"right_upper_arm", "right_lower_arm", "right_hand"}:
+            bad = (x_rel > -sh_lat * 0.78) | (y < arm_low_y) | (y > neck_y + 0.04 * char_h)
+            dists[bad, bi] += char_h * 1.6
+        elif can == "left_shoulder":
+            bad = (x_rel < -mid_tol) | (y < chest_y - 0.04 * char_h) | (y > neck_y + 0.03 * char_h)
+            dists[bad, bi] += char_h * 1.4
+        elif can == "right_shoulder":
+            bad = (x_rel > mid_tol) | (y < chest_y - 0.04 * char_h) | (y > neck_y + 0.03 * char_h)
+            dists[bad, bi] += char_h * 1.4
         elif can in _LEFT_LEG_BONES:
-            bad = (x_rel < -mid_tol) | (y > hips_y + 0.08 * char_h)
-            dists[bad, bi] += char_h * 1.5
+            bad = (x_rel < -mid_tol) | (y > hips_y + 0.05 * char_h)
+            dists[bad, bi] += char_h * 1.6
         elif can in _RIGHT_LEG_BONES:
-            bad = (x_rel > mid_tol) | (y > hips_y + 0.08 * char_h)
-            dists[bad, bi] += char_h * 1.5
-        elif can in _TORSO_BONES:
-            outer_arm = (np.abs(x_rel) > sh_lat * 1.35) & (y > hips_y - 0.08 * char_h) & (y < sh_y + 0.12 * char_h)
-            dists[outer_arm, bi] += char_h * 0.75
+            bad = (x_rel > mid_tol) | (y > hips_y + 0.05 * char_h)
+            dists[bad, bi] += char_h * 1.6
+        elif can in {"hips", "spine", "chest", "upper_chest"}:
+            outer_arm = (np.abs(x_rel) > sh_lat * 1.02) & (y > min(wrist_y, hips_y) - 0.08 * char_h) & (y < sh_y + 0.08 * char_h)
+            dists[outer_arm, bi] += char_h * 1.4
+            if can in {"hips", "spine", "chest"}:
+                dists[y > neck_y + 0.02 * char_h, bi] += char_h * 1.2
+            else:
+                dists[y > head_y + 0.02 * char_h, bi] += char_h * 1.2
+        elif can in {"neck", "head"}:
+            dists[(np.abs(x_rel) > sh_lat * 1.05) | (y < chest_y), bi] += char_h * 1.4
 
-    eps = 0.012 * char_h
-    p_exp = max(1.5, min(8.0, float(falloff or 4.0)))
-    raw_w = 1.0 / np.power(dists + eps, p_exp)
-    row_sum = np.maximum(raw_w.sum(axis=1, keepdims=True), 1e-12)
-    w0 = raw_w / row_sum
+    adj_norm, has_nbr, len_graph = _build_edge_adjacency(u_pts, u_faces)
+    d_eff = dists.copy()
+    if weight_mode == "geodesic" and len_graph is not None and n_u > 0:
+        best_bone = np.argmin(dists, axis=1)
+        for bi in range(len(specs)):
+            owned = np.where(best_bone == bi)[0]
+            if len(owned) >= 8:
+                d_own = dists[owned, bi]
+                thresh = np.percentile(d_own, 35)
+                seeds = owned[d_own <= thresh]
+                if len(seeds) > 250:
+                    seeds = seeds[np.linspace(0, len(seeds) - 1, 250, dtype=np.int64)]
+            else:
+                k = min(24, n_u)
+                seeds = np.argpartition(dists[:, bi], k - 1)[:k]
+            if len(seeds):
+                d_geo = dijkstra(len_graph, directed=False, indices=seeds, min_only=True)
+                fin = np.isfinite(d_geo)
+                d_eff[fin, bi] = 0.25 * dists[fin, bi] + 0.75 * d_geo[fin]
 
-    adj_norm, has_nbr = _build_edge_adjacency(pts, faces)
-    weights = w0.copy()
+    eps = 0.014 * char_h
+    p_exp = max(1.5, min(8.0, float(falloff or 4.5)))
+    raw_w = 1.0 / np.power(d_eff + eps, p_exp)
+    weights = raw_w / np.maximum(raw_w.sum(axis=1, keepdims=True), 1e-12)
+
     if adj_norm is not None and has_nbr is not None:
         if weight_mode == "geodesic":
-            # Screened heat diffusion along manifold edges preserves islands & joint separation
-            diff_steps = max(6, int(smooth_iterations) * 4 + 6)
-            alpha = 0.22
-            for _ in range(diff_steps):
-                weights = np.where(has_nbr, alpha * w0 + (1.0 - alpha) * (adj_norm @ weights), weights)
-            for _ in range(max(0, int(smooth_iterations))):
-                weights = np.where(has_nbr, 0.5 * weights + 0.5 * (adj_norm @ weights), weights)
+            n_smooth = max(3, int(smooth_iterations or 2) + 2)
         else:
-            for _ in range(max(0, int(smooth_iterations))):
-                weights = np.where(has_nbr, 0.45 * weights + 0.55 * (adj_norm @ weights), weights)
+            n_smooth = max(0, int(smooth_iterations or 0))
+        for _ in range(n_smooth):
+            weights = np.where(has_nbr, 0.45 * weights + 0.55 * (adj_norm @ weights), weights)
 
-    return _pack_top4_weights(weights)
+    j_u, w_u = _pack_top4_weights(weights)
+    return j_u[inv], w_u[inv]
 
 
 def _extract_prim_faces(gltf: dict[str, Any], bin_chunk: bytes, prim: dict[str, Any], n_pts: int) -> np.ndarray:
@@ -1260,6 +1360,106 @@ def _finalize_clips(clips: list[dict[str, Any]]) -> list[dict[str, Any]]:
 # Main Auto-Rigging, Skin Re-Weighting & GLB Inspection Functions
 # ---------------------------------------------------------------------------
 
+def _compact_glb_buffers(gltf: dict[str, Any], buf: bytes | bytearray) -> tuple[dict[str, Any], bytes]:
+    """Garbage-collect unreferenced accessors/bufferViews and repack BIN payload compactly."""
+    accessors = gltf.get("accessors", []) or []
+    buffer_views = gltf.get("bufferViews", []) or []
+    old_buf = memoryview(buf)
+
+    acc_map: dict[int, int] = {}
+
+    def _keep_acc(idx: Any) -> Optional[int]:
+        if not isinstance(idx, int) or idx < 0 or idx >= len(accessors):
+            return None
+        if idx not in acc_map:
+            acc_map[idx] = len(acc_map)
+        return acc_map[idx]
+
+    for mesh in gltf.get("meshes", []) or []:
+        for prim in mesh.get("primitives", []) or []:
+            if "indices" in prim:
+                prim["indices"] = _keep_acc(prim["indices"])
+            attrs = prim.get("attributes") or {}
+            for k in list(attrs.keys()):
+                mapped = _keep_acc(attrs[k])
+                if mapped is None:
+                    del attrs[k]
+                else:
+                    attrs[k] = mapped
+            for tgt in prim.get("targets", []) or []:
+                for k in list(tgt.keys()):
+                    mapped = _keep_acc(tgt[k])
+                    if mapped is None:
+                        del tgt[k]
+                    else:
+                        tgt[k] = mapped
+
+    for skin in gltf.get("skins", []) or []:
+        if "inverseBindMatrices" in skin:
+            skin["inverseBindMatrices"] = _keep_acc(skin["inverseBindMatrices"])
+
+    for anim in gltf.get("animations", []) or []:
+        for smp in anim.get("samplers", []) or []:
+            if "input" in smp:
+                smp["input"] = _keep_acc(smp["input"])
+            if "output" in smp:
+                smp["output"] = _keep_acc(smp["output"])
+
+    # Order kept accessors by new index
+    kept_old_accs = sorted(acc_map.keys(), key=lambda k: acc_map[k])
+    new_accessors = [copy.deepcopy(accessors[k]) for k in kept_old_accs]
+
+    bv_map: dict[int, int] = {}
+
+    def _keep_bv(idx: Any) -> Optional[int]:
+        if not isinstance(idx, int) or idx < 0 or idx >= len(buffer_views):
+            return None
+        if idx not in bv_map:
+            bv_map[idx] = len(bv_map)
+        return bv_map[idx]
+
+    for acc in new_accessors:
+        if "bufferView" in acc:
+            acc["bufferView"] = _keep_bv(acc["bufferView"])
+        sparse_obj = acc.get("sparse")
+        if isinstance(sparse_obj, dict):
+            s_idx = sparse_obj.get("indices")
+            if isinstance(s_idx, dict) and "bufferView" in s_idx:
+                s_idx["bufferView"] = _keep_bv(s_idx["bufferView"])
+            s_val = sparse_obj.get("values")
+            if isinstance(s_val, dict) and "bufferView" in s_val:
+                s_val["bufferView"] = _keep_bv(s_val["bufferView"])
+
+    for img in gltf.get("images", []) or []:
+        if "bufferView" in img:
+            img["bufferView"] = _keep_bv(img["bufferView"])
+
+    kept_old_bvs = sorted(bv_map.keys(), key=lambda k: bv_map[k])
+    new_bvs: list[dict[str, Any]] = []
+    new_buf = bytearray()
+    for old_idx in kept_old_bvs:
+        bv = copy.deepcopy(buffer_views[old_idx])
+        old_off = int(bv.get("byteOffset", 0) or 0)
+        old_len = int(bv.get("byteLength", 0) or 0)
+        while len(new_buf) % 4 != 0:
+            new_buf.append(0)
+        new_off = len(new_buf)
+        slice_bytes = bytes(old_buf[old_off: old_off + old_len])
+        new_buf.extend(slice_bytes)
+        bv["buffer"] = 0
+        bv["byteOffset"] = new_off
+        bv["byteLength"] = len(slice_bytes)
+        new_bvs.append(bv)
+
+    while len(new_buf) % 4 != 0:
+        new_buf.append(0)
+
+    gltf["accessors"] = new_accessors
+    gltf["bufferViews"] = new_bvs
+    gltf["buffers"] = [{"byteLength": len(new_buf)}]
+    return gltf, bytes(new_buf)
+
+
 def _append_bv(gltf: dict[str, Any], buf: bytearray, data_bytes: bytes, *, target: Optional[int] = None) -> int:
     while len(buf) % 4 != 0:
         buf.append(0)
@@ -1495,7 +1695,8 @@ def rig_humanoid_glb(
                 gltf_anims.append({"name": clip["name"], "samplers": samplers, "channels": channels})
                 anim_names.append(clip["name"])
 
-    out_bytes = glb.build_glb(gltf, bytes(buf))
+    gltf, compact_buf = _compact_glb_buffers(gltf, buf)
+    out_bytes = glb.build_glb(gltf, compact_buf)
     parent_idx_by_id = {specs[idx]["id"]: idx for idx in range(len(specs))}
     info = {
         "bone_count": len(specs),
@@ -1580,11 +1781,22 @@ def recompute_skin_weights_glb(
                 dense = np.zeros((len(pts), n_bones), dtype=np.float64)
                 row_idx = np.arange(len(pts))[:, None]
                 np.add.at(dense, (row_idx, np.clip(j_old, 0, n_bones - 1)), np.maximum(w_old, 0.0))
-                adj_norm, has_nbr = _build_edge_adjacency(world_pts, faces)
+
+                # Weld UV-seam coincident vertices so smoothing heals seam splits cleanly
+                char_h = max(0.2, float(world_pts[:, 1].max() - world_pts[:, 1].min())) if len(world_pts) else 1.75
+                u_pts, inv = _weld_positions(world_pts, char_h)
+                u_faces = inv[faces] if len(faces) else faces
+                u_dense = np.zeros((len(u_pts), n_bones), dtype=np.float64)
+                u_counts = np.bincount(inv, minlength=len(u_pts))[:, None]
+                np.add.at(u_dense, inv, dense)
+                u_dense /= np.maximum(u_counts, 1)
+
+                adj_norm, has_nbr, _ = _build_edge_adjacency(u_pts, u_faces)
                 if adj_norm is not None and has_nbr is not None:
-                    for _ in range(max(1, int(smooth_iterations or 1))):
-                        dense = np.where(has_nbr, 0.45 * dense + 0.55 * (adj_norm @ dense), dense)
-                joints_arr, weights_arr = _pack_top4_weights(dense)
+                    for _ in range(max(2, int(smooth_iterations or 1))):
+                        u_dense = np.where(has_nbr, 0.45 * u_dense + 0.55 * (adj_norm @ u_dense), u_dense)
+                j_u, w_u = _pack_top4_weights(u_dense)
+                joints_arr, weights_arr = j_u[inv], w_u[inv]
                 j_bv = _append_bv(gltf, buf, joints_arr.astype("<u2").tobytes(), target=34962)
                 w_bv = _append_bv(gltf, buf, weights_arr.astype("<f4").tobytes(), target=34962)
                 attrs["JOINTS_0"] = _append_acc(gltf, j_bv, 5123, len(pts), "VEC4")
@@ -1610,7 +1822,121 @@ def recompute_skin_weights_glb(
                 attrs["JOINTS_0"] = j_acc
                 attrs["WEIGHTS_0"] = w_acc
 
-    out_bytes = glb.build_glb(gltf, bytes(buf))
+    gltf, compact_buf = _compact_glb_buffers(gltf, buf)
+    out_bytes = glb.build_glb(gltf, compact_buf)
+    return out_bytes, inspect_rig_glb(out_bytes)
+
+
+def transfer_skin_weights_glb(
+    target_glb_bytes: bytes,
+    source_glb_bytes: bytes,
+) -> tuple[bytes, dict[str, Any]]:
+    """Transfer skin weights from *source_glb_bytes* onto *target_glb_bytes* via welded 3D KD-tree.
+
+    Preserves target mesh topology, vertex count, materials, skeleton hierarchy, and all animation clips.
+    """
+    tgt_insp = inspect_rig_glb(target_glb_bytes)
+    src_insp = inspect_rig_glb(source_glb_bytes)
+    if not tgt_insp.get("has_rig"):
+        raise ValueError("Target mesh must be rigged before transferring skin weights.")
+    if not src_insp.get("has_rig"):
+        raise ValueError("Source mesh has no rig / skin weights to transfer.")
+
+    tgt_bones = tgt_insp["bones"]
+    tgt_by_name = {b["name"]: b["index"] for b in tgt_bones}
+    tgt_by_can = {}
+    for b in tgt_bones:
+        can = b.get("canonical") or _infer_canonical(b["name"])
+        if can and can not in tgt_by_can:
+            tgt_by_can[can] = b["index"]
+
+    src_bones = src_insp["bones"]
+    src_to_tgt: list[int] = []
+    for sb in src_bones:
+        t_idx = tgt_by_name.get(sb["name"])
+        if t_idx is None:
+            can = sb.get("canonical") or _infer_canonical(sb["name"])
+            if can is not None:
+                t_idx = tgt_by_can.get(can)
+        src_to_tgt.append(int(t_idx) if t_idx is not None else 0)
+    src_to_tgt_arr = np.array(src_to_tgt, dtype=np.int64)
+    n_tgt_bones = len(tgt_bones)
+
+    src_gltf, src_bin = glb.parse_glb(source_glb_bytes)
+    src_world_mats = _compute_world_matrices(src_gltf)
+    src_mesh_mats: dict[int, np.ndarray] = {}
+    for n_idx, nd in enumerate(src_gltf.get("nodes", [])):
+        m_idx = nd.get("mesh")
+        if isinstance(m_idx, int) and m_idx not in src_mesh_mats:
+            src_mesh_mats[m_idx] = src_world_mats.get(n_idx, np.eye(4, dtype=np.float64))
+
+    src_pts_chunks: list[np.ndarray] = []
+    src_dense_chunks: list[np.ndarray] = []
+    for m_idx, mesh in enumerate(src_gltf.get("meshes", [])):
+        mat = src_mesh_mats.get(m_idx, np.eye(4, dtype=np.float64))
+        for prim in mesh.get("primitives", []):
+            attrs = prim.get("attributes", {})
+            pos_idx = attrs.get("POSITION")
+            j_idx = attrs.get("JOINTS_0")
+            w_idx = attrs.get("WEIGHTS_0")
+            if not (isinstance(pos_idx, int) and isinstance(j_idx, int) and isinstance(w_idx, int)):
+                continue
+            pts_s = _read_accessor_array(src_gltf, src_bin, pos_idx).astype(np.float64)
+            world_s = (np.hstack([pts_s, np.ones((len(pts_s), 1), dtype=np.float64)]) @ mat.T)[:, :3]
+            j_s = _read_accessor_array(src_gltf, src_bin, j_idx).astype(np.int64)
+            w_s = np.maximum(_read_accessor_array(src_gltf, src_bin, w_idx).astype(np.float64), 0.0)
+            mapped_j = src_to_tgt_arr[np.clip(j_s, 0, len(src_to_tgt_arr) - 1)]
+            dense_s = np.zeros((len(pts_s), n_tgt_bones), dtype=np.float64)
+            rows_s = np.arange(len(pts_s))[:, None]
+            np.add.at(dense_s, (rows_s, mapped_j), w_s)
+            src_pts_chunks.append(world_s)
+            src_dense_chunks.append(dense_s)
+
+    if not src_pts_chunks:
+        raise ValueError("Source mesh contains no skinned vertex weights.")
+
+    src_all_pts = np.vstack(src_pts_chunks)
+    src_all_dense = np.vstack(src_dense_chunks)
+    tree = cKDTree(src_all_pts)
+
+    tgt_gltf, tgt_bin = glb.parse_glb(target_glb_bytes)
+    tgt_gltf = copy.deepcopy(tgt_gltf)
+    buf = bytearray(tgt_bin)
+    tgt_world_mats = _compute_world_matrices(tgt_gltf)
+    tgt_mesh_mats: dict[int, np.ndarray] = {}
+    for n_idx, nd in enumerate(tgt_gltf.get("nodes", [])):
+        m_idx = nd.get("mesh")
+        if isinstance(m_idx, int) and m_idx not in tgt_mesh_mats:
+            tgt_mesh_mats[m_idx] = tgt_world_mats.get(n_idx, np.eye(4, dtype=np.float64))
+
+    skin_cache: dict[tuple[int, int], tuple[int, int]] = {}
+    for m_idx, mesh in enumerate(tgt_gltf.get("meshes", [])):
+        mat = tgt_mesh_mats.get(m_idx, np.eye(4, dtype=np.float64))
+        for prim in mesh.get("primitives", []):
+            attrs = prim.setdefault("attributes", {})
+            pos_idx = attrs.get("POSITION")
+            if not isinstance(pos_idx, int):
+                continue
+            cache_key = (pos_idx, m_idx)
+            if cache_key not in skin_cache:
+                pts_t = _read_accessor_array(tgt_gltf, bytes(buf), pos_idx).astype(np.float64)
+                world_t = (np.hstack([pts_t, np.ones((len(pts_t), 1), dtype=np.float64)]) @ mat.T)[:, :3]
+                char_h = max(0.2, float(world_t[:, 1].max() - world_t[:, 1].min())) if len(world_t) else 1.75
+                u_pts, inv = _weld_positions(world_t, char_h)
+                _, nn_idx = tree.query(u_pts)
+                u_dense = src_all_dense[nn_idx]
+                j_u, w_u = _pack_top4_weights(u_dense)
+                j_arr, w_arr = j_u[inv], w_u[inv]
+                j_bv = _append_bv(tgt_gltf, buf, j_arr.astype("<u2").tobytes(), target=34962)
+                w_bv = _append_bv(tgt_gltf, buf, w_arr.astype("<f4").tobytes(), target=34962)
+                skin_cache[cache_key] = (
+                    _append_acc(tgt_gltf, j_bv, 5123, len(pts_t), "VEC4"),
+                    _append_acc(tgt_gltf, w_bv, 5126, len(pts_t), "VEC4"),
+                )
+            attrs["JOINTS_0"], attrs["WEIGHTS_0"] = skin_cache[cache_key]
+
+    tgt_gltf, compact_buf = _compact_glb_buffers(tgt_gltf, buf)
+    out_bytes = glb.build_glb(tgt_gltf, compact_buf)
     return out_bytes, inspect_rig_glb(out_bytes)
 
 
@@ -1676,7 +2002,8 @@ def update_skin_weights_glb(
     if updated == 0:
         raise ValueError("No matching mesh primitives were updated.")
 
-    out_bytes = glb.build_glb(gltf, bytes(buf))
+    gltf, compact_buf = _compact_glb_buffers(gltf, buf)
+    out_bytes = glb.build_glb(gltf, compact_buf)
     return out_bytes, inspect_rig_glb(out_bytes)
 
 

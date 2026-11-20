@@ -1032,3 +1032,160 @@
     padding: 0.34rem 0.6rem;
     font-size: 0.68rem;
 }
+
+.rg-save-copy-row {
+    margin-top: 2px;
+    font-size: 0.66rem;
+    color: #94a3b8;
+}
+
+#rg-toggle-grouped {
+    margin-left: auto;
+}
+
+.rg-group-wrap {
+    display: flex;
+    flex-direction: column;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(15, 23, 42, 0.52);
+    overflow: hidden;
+    flex-shrink: 0;
+}
+
+.rg-group-wrap.has-active {
+    border-color: rgba(56, 189, 248, 0.65);
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.2);
+}
+
+.rg-group-hdr {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 6px;
+    background: transparent;
+    border: none;
+    color: inherit;
+    cursor: pointer;
+    text-align: left;
+    width: 100%;
+    transition: background 0.15s ease;
+}
+
+.rg-group-hdr:hover {
+    background: rgba(30, 41, 59, 0.72);
+}
+
+.rg-group-top {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+}
+
+.rg-group-top .rg-card-title {
+    flex: 1;
+    min-width: 0;
+}
+
+.rg-group-count {
+    font-size: 0.59rem;
+    font-weight: 700;
+    padding: 1px 5px;
+    border-radius: 99px;
+    background: rgba(56, 189, 248, 0.18);
+    color: #7dd3fc;
+    flex-shrink: 0;
+}
+
+.rg-group-chev {
+    font-size: 0.68rem;
+    color: #94a3b8;
+    transition: transform 0.15s ease;
+    flex-shrink: 0;
+}
+
+.rg-group-wrap.expanded .rg-group-chev {
+    transform: rotate(90deg);
+    color: #7dd3fc;
+}
+
+.rg-group-children {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 4px 6px 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    background: rgba(8, 13, 24, 0.58);
+}
+
+.rg-variant-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    background: rgba(15, 23, 42, 0.55);
+    cursor: pointer;
+    transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.rg-variant-row:hover {
+    border-color: rgba(56, 189, 248, 0.45);
+    background: rgba(30, 41, 59, 0.8);
+}
+
+.rg-variant-row.active {
+    border-color: rgba(56, 189, 248, 0.85);
+    background: rgba(14, 116, 144, 0.28);
+}
+
+.rg-var-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+}
+
+.rg-var-role {
+    font-size: 0.65rem;
+    font-weight: 700;
+    color: #e2e8f0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.rg-var-name {
+    font-size: 0.59rem;
+    color: #94a3b8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.rg-card-del,
+.rg-var-del {
+    border: none;
+    background: transparent;
+    color: #64748b;
+    padding: 3px 5px;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 0.66rem;
+    opacity: 0.45;
+    flex-shrink: 0;
+}
+
+.rg-asset-card:hover .rg-card-del,
+.rg-variant-row:hover .rg-var-del {
+    opacity: 1;
+}
+
+.rg-card-del:hover,
+.rg-var-del:hover {
+    color: #fca5a5;
+    background: rgba(239, 68, 68, 0.15);
+}

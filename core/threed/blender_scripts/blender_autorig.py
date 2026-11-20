@@ -12,7 +12,8 @@ import sys
 from pathlib import Path
 
 import bpy
-from mathutils import Euler
+import bmesh
+from mathutils import Euler, kdtree
 
 
 def _gltf_to_blender(pt):
@@ -186,12 +187,28 @@ def main() -> None:
                 vg.add([v.index], 1.0, "REPLACE")
 
     for eb_bone in arm_data.bones:
-        eb_bone.envelope_distance = 0.25
+        eb_bone.envelope_distance = 0.12
 
+    # Build temporary welded manifold proxy copies so UV-seam splits do not break Bone Heat
+    proxy_pairs = []
+    for orig in mesh_objs:
+        proxy_mesh = orig.data.copy()
+        bm = bmesh.new()
+        bm.from_mesh(proxy_mesh)
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-4)
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        bm.to_mesh(proxy_mesh)
+        bm.free()
+        proxy_obj = bpy.data.objects.new(f"__HeatProxy_{orig.name}", proxy_mesh)
+        proxy_obj.matrix_world = orig.matrix_world.copy()
+        bpy.context.collection.objects.link(proxy_obj)
+        proxy_pairs.append((orig, proxy_obj))
+
+    proxy_objs = [pair[1] for pair in proxy_pairs]
     weight_method = "ARMATURE_AUTO"
     bpy.ops.object.select_all(action="DESELECT")
-    for m in mesh_objs:
-        m.select_set(True)
+    for pm in proxy_objs:
+        pm.select_set(True)
     arm_obj.select_set(True)
     bpy.context.view_layer.objects.active = arm_obj
     try:
@@ -199,28 +216,67 @@ def main() -> None:
     except Exception:
         pass
 
-    if not _mesh_has_weights(mesh_objs):
+    if not _mesh_has_weights(proxy_objs):
         weight_method = "ARMATURE_ENVELOPE"
-        for m in mesh_objs:
-            for mod in list(m.modifiers):
+        for pm in proxy_objs:
+            for mod in list(pm.modifiers):
                 if mod.type == "ARMATURE":
-                    m.modifiers.remove(mod)
-        if any(m.parent is not None for m in mesh_objs):
+                    pm.modifiers.remove(mod)
+        if any(pm.parent is not None for pm in proxy_objs):
             bpy.ops.object.select_all(action="DESELECT")
-            for m in mesh_objs:
-                m.select_set(True)
-            bpy.context.view_layer.objects.active = mesh_objs[0]
+            for pm in proxy_objs:
+                pm.select_set(True)
+            bpy.context.view_layer.objects.active = proxy_objs[0]
             bpy.ops.object.parent_clear(type="CLEAR_KEEP_TRANSFORM")
         bpy.ops.object.select_all(action="DESELECT")
-        for m in mesh_objs:
-            m.select_set(True)
+        for pm in proxy_objs:
+            pm.select_set(True)
         arm_obj.select_set(True)
         bpy.context.view_layer.objects.active = arm_obj
         try:
             bpy.ops.object.parent_set(type="ARMATURE_ENVELOPE")
         except Exception:
-            if any(m.parent is None for m in mesh_objs):
+            if any(pm.parent is None for pm in proxy_objs):
                 bpy.ops.object.parent_set(type="ARMATURE")
+
+    _fill_unweighted_vertices(proxy_objs, arm_obj)
+
+    # Transfer welded proxy weights cleanly back onto original meshes and delete proxies
+    for orig, proxy in proxy_pairs:
+        orig.vertex_groups.clear()
+        p_vg_names = [vg.name for vg in proxy.vertex_groups]
+        orig_vgs = {}
+        for gname in p_vg_names:
+            orig_vgs[gname] = orig.vertex_groups.new(name=gname)
+
+        p_verts = proxy.data.vertices
+        kd = kdtree.KDTree(len(p_verts))
+        for pv in p_verts:
+            kd.insert(pv.co, pv.index)
+        kd.balance()
+
+        # Precompute per-proxy-vertex list of (group_name, weight)
+        p_weights = []
+        for pv in p_verts:
+            items = [(p_vg_names[g.group], g.weight) for g in pv.groups if g.group < len(p_vg_names) and g.weight > 1e-6]
+            p_weights.append(items)
+
+        for ov in orig.data.vertices:
+            _co, pidx, _dist = kd.find(ov.co)
+            if pidx is not None and 0 <= pidx < len(p_weights):
+                for gname, wval in p_weights[pidx]:
+                    orig_vgs[gname].add([ov.index], wval, "REPLACE")
+
+        p_mesh_data = proxy.data
+        bpy.data.objects.remove(proxy, do_unlink=True)
+        bpy.data.meshes.remove(p_mesh_data, do_unlink=True)
+
+    bpy.ops.object.select_all(action="DESELECT")
+    for m in mesh_objs:
+        m.select_set(True)
+    arm_obj.select_set(True)
+    bpy.context.view_layer.objects.active = arm_obj
+    bpy.ops.object.parent_set(type="ARMATURE")
 
     _fill_unweighted_vertices(mesh_objs, arm_obj)
 
@@ -228,6 +284,8 @@ def main() -> None:
         hips = name_by_canonical.get("hips", "")
         spine = name_by_canonical.get("spine", "")
         chest = name_by_canonical.get("chest", "")
+        upper_chest = name_by_canonical.get("upper_chest", "")
+        head = name_by_canonical.get("head", "")
         l_arm = name_by_canonical.get("left_upper_arm", "")
         r_arm = name_by_canonical.get("right_upper_arm", "")
         l_fore = name_by_canonical.get("left_lower_arm", "")
@@ -236,14 +294,16 @@ def main() -> None:
         r_leg = name_by_canonical.get("right_upper_leg", "")
         l_knee = name_by_canonical.get("left_lower_leg", "")
         r_knee = name_by_canonical.get("right_lower_leg", "")
+        l_foot = name_by_canonical.get("left_foot", "")
+        r_foot = name_by_canonical.get("right_foot", "")
 
         _bake_clip(
             arm_obj,
             "Idle",
             [
-                (1, {chest: (0, 0, 0)}),
-                (20, {chest: (3, 0, 0)}),
-                (40, {chest: (0, 0, 0)}),
+                (1, {chest: (0, 0, 0), upper_chest: (0, 0, 0), head: (0, -3, 0)}),
+                (20, {chest: (3, 0, 0), upper_chest: (2, 0, 0), head: (0, 3, 0)}),
+                (40, {chest: (0, 0, 0), upper_chest: (0, 0, 0), head: (0, -3, 0)}),
             ],
         )
         _bake_clip(
@@ -257,15 +317,53 @@ def main() -> None:
         )
         _bake_clip(
             arm_obj,
+            "Run",
+            [
+                (1, {spine: (12, 8, 0), l_leg: (-45, 0, 0), r_leg: (32, 0, 0), l_knee: (15, 0, 0), r_knee: (35, 0, 0), l_arm: (35, 0, 0), r_arm: (-35, 0, 0), l_fore: (-40, 20, 0), r_fore: (-40, -20, 0)}),
+                (10, {spine: (12, -8, 0), l_leg: (32, 0, 0), r_leg: (-45, 0, 0), l_knee: (60, 0, 0), r_knee: (15, 0, 0), l_arm: (-35, 0, 0), r_arm: (35, 0, 0), l_fore: (-40, 20, 0), r_fore: (-40, -20, 0)}),
+                (20, {spine: (12, 8, 0), l_leg: (-45, 0, 0), r_leg: (32, 0, 0), l_knee: (15, 0, 0), r_knee: (35, 0, 0), l_arm: (35, 0, 0), r_arm: (-35, 0, 0), l_fore: (-40, 20, 0), r_fore: (-40, -20, 0)}),
+            ],
+        )
+        _bake_clip(
+            arm_obj,
+            "Jump",
+            [
+                (1, {l_leg: (0, 0, 0), r_leg: (0, 0, 0)}),
+                (8, {l_leg: (-30, 0, 0), r_leg: (-30, 0, 0), l_knee: (50, 0, 0), r_knee: (50, 0, 0), l_arm: (20, 0, -10), r_arm: (20, 0, 10)}),
+                (18, {l_leg: (-45, 0, 0), r_leg: (-45, 0, 0), l_knee: (70, 0, 0), r_knee: (70, 0, 0), l_arm: (0, 0, 55), r_arm: (0, 0, -55)}),
+                (30, {l_leg: (0, 0, 0), r_leg: (0, 0, 0), l_knee: (0, 0, 0), r_knee: (0, 0, 0), l_arm: (0, 0, 0), r_arm: (0, 0, 0)}),
+            ],
+        )
+        _bake_clip(
+            arm_obj,
+            "Wave",
+            [
+                (1, {r_arm: (0, 0, 0), r_fore: (0, 0, 0)}),
+                (12, {r_arm: (0, 0, -105), r_fore: (0, 0, -35), head: (0, -8, -5)}),
+                (20, {r_arm: (0, 0, -105), r_fore: (0, 0, -10), head: (0, -8, -5)}),
+                (28, {r_arm: (0, 0, -105), r_fore: (0, 0, -40), head: (0, -8, -5)}),
+                (40, {r_arm: (0, 0, 0), r_fore: (0, 0, 0), head: (0, 0, 0)}),
+            ],
+        )
+        _bake_clip(
+            arm_obj,
+            "T-Pose",
+            [
+                (1, {l_arm: (0, 0, 35), r_arm: (0, 0, -35)}),
+                (15, {l_arm: (0, 0, 35), r_arm: (0, 0, -35)}),
+            ],
+        )
+        _bake_clip(
+            arm_obj,
             "MMD_StressTest",
             [
                 (1, {hips: (0, 0, 0), spine: (0, 0, 0)}),
                 (20, {spine: (5, 22, 8), l_arm: (20, 0, 100), l_fore: (-75, 0, 0)}),
-                (45, {spine: (22, 0, 0), l_leg: (-82, 0, 12), r_leg: (-82, 0, -12), l_knee: (108, 0, 0), r_knee: (108, 0, 0), l_arm: (0, 0, 125), r_arm: (0, 0, -125)}),
+                (45, {spine: (22, 0, 0), l_leg: (-82, 0, 12), r_leg: (-82, 0, -12), l_knee: (108, 0, 0), r_knee: (108, 0, 0), l_arm: (0, 0, 125), r_arm: (0, 0, -125), l_foot: (-25, 0, 0), r_foot: (-25, 0, 0)}),
                 (70, {l_leg: (-98, 0, 10), r_leg: (10, 0, 0), l_knee: (10, 0, 0), spine: (-10, -15, 0)}),
                 (95, {hips: (0, 180, 0), l_leg: (-65, 0, 8), r_leg: (-65, 0, -8), l_knee: (95, 0, 0), r_knee: (95, 0, 0)}),
                 (120, {hips: (0, 360, 0), l_arm: (-50, -25, 110), r_arm: (-50, 25, -110), l_fore: (-105, 0, 0), r_fore: (-105, 0, 0)}),
-                (150, {hips: (0, 360, 0), spine: (0, 0, 0), l_arm: (0, 0, 0), r_arm: (0, 0, 0), l_leg: (0, 0, 0), r_leg: (0, 0, 0)}),
+                (150, {hips: (0, 360, 0), spine: (0, 0, 0), l_arm: (0, 0, 0), r_arm: (0, 0, 0), l_leg: (0, 0, 0), r_leg: (0, 0, 0), l_foot: (0, 0, 0), r_foot: (0, 0, 0)}),
             ],
         )
 

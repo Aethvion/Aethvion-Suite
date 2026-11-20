@@ -12,7 +12,7 @@
     var KIND_ICONS = { image: 'fa-image', mesh: 'fa-cube', audio: 'fa-volume-high', video: 'fa-film',
                        text: 'fa-file-lines', json: 'fa-file-code', file: 'fa-file' };
 
-    var S = { kind: '', meshFilter: 'all', q: '', loadTicket: 0, total: 0, assets: [], selected: null, selectedAsset: null,
+    var S = { kind: '', meshFilter: 'all', groupMeshes: true, expandedGroups: {}, q: '', loadTicket: 0, total: 0, assets: [], selected: null, selectedAsset: null,
               endpoints: [], caps: [], cap: '', templates: [], viewer: null, editingId: null, testing: null };
     var inited = false;
     var tdUtils = (typeof window !== 'undefined' && window.ThreeDAssetUtils) ? window.ThreeDAssetUtils : null;
@@ -105,40 +105,99 @@
         renderGrid();
     }
 
+    function renderSingleCard(a) {
+        var thumb;
+        if (a.kind === 'image') {
+            thumb = '<img loading="lazy" src="' + esc(a.url) + '" alt="">';
+        } else if (a.kind === 'mesh') {
+            var mThumb = a.thumbnail_url || ('/api/assets/' + encodeURIComponent(a.id) + '/thumbnail');
+            thumb = '<img loading="lazy" src="' + esc(mThumb) + '" alt="">';
+        } else {
+            thumb = '<i class="fas ' + (KIND_ICONS[a.kind] || 'fa-file') + '"></i>';
+        }
+        var src = a.source || {};
+        var origin = src.endpoint || src.workflow_name || src.type || '';
+        var meshExtras = '';
+        if (a.kind === 'mesh') {
+            var info = getMeshInfoSafe(a);
+            if (info.inputImageName) {
+                meshExtras += '<div class="al-card-sub-img" title="Input image: ' + esc(info.inputImageName) + '">from ' + esc(info.inputImageName) + '</div>';
+            }
+            if (tdUtils && tdUtils.renderMeshBadgesHtml) {
+                meshExtras += '<div class="al-card-badges">' + tdUtils.renderMeshBadgesHtml(a, {
+                    badgeClass: 'al-mbadge', maxBadges: 4, showUntextured: true
+                }) + '</div>';
+            }
+        }
+        return '<button class="al-card' + (S.selected === a.id ? ' selected' : '') + '" data-asset="' + a.id + '">' +
+               '<div class="al-thumb">' + thumb + '</div>' +
+               '<div class="al-card-meta">' +
+               '<div class="al-card-name" title="' + esc(a.name) + '">' + esc(a.name) + '.' + esc(a.ext) + '</div>' +
+               '<div class="al-card-sub"><span>' + esc(origin) + '</span><span>' + esc(fmtDate(a.created_at)) + '</span></div>' +
+               meshExtras +
+               '</div></button>';
+    }
+
     function renderGrid() {
         var grid = $('al-grid');
-        grid.innerHTML = S.assets.map(function (a) {
-            var thumb;
-            if (a.kind === 'image') {
-                thumb = '<img loading="lazy" src="' + esc(a.url) + '" alt="">';
-            } else if (a.kind === 'mesh') {
-                var mThumb = a.thumbnail_url || ('/api/assets/' + encodeURIComponent(a.id) + '/thumbnail');
-                thumb = '<img loading="lazy" src="' + esc(mThumb) + '" alt="">';
-            } else {
-                thumb = '<i class="fas ' + (KIND_ICONS[a.kind] || 'fa-file') + '"></i>';
+        var useGrouping = Boolean(S.groupMeshes && tdUtils && tdUtils.groupMeshAssets);
+        if (!useGrouping) {
+            grid.innerHTML = S.assets.map(renderSingleCard).join('');
+            $('al-empty').style.display = S.assets.length ? 'none' : '';
+            $('al-more').style.display = S.assets.length < S.total ? '' : 'none';
+            return;
+        }
+
+        var meshList = S.assets.filter(function (a) { return a.kind === 'mesh'; });
+        var groups = tdUtils.groupMeshAssets(meshList);
+        var groupByAssetId = new Map();
+        groups.forEach(function (g) {
+            g.variants.forEach(function (v) { groupByAssetId.set(v.id, g); });
+        });
+        var renderedGroupKeys = new Set();
+        var html = [];
+
+        S.assets.forEach(function (a) {
+            if (a.kind !== 'mesh') {
+                html.push(renderSingleCard(a));
+                return;
             }
-            var src = a.source || {};
-            var origin = src.endpoint || src.workflow_name || src.type || '';
-            var meshExtras = '';
-            if (a.kind === 'mesh') {
-                var info = getMeshInfoSafe(a);
-                if (info.inputImageName) {
-                    meshExtras += '<div class="al-card-sub-img" title="Input image: ' + esc(info.inputImageName) + '">from ' + esc(info.inputImageName) + '</div>';
-                }
-                if (tdUtils && tdUtils.renderMeshBadgesHtml) {
-                    meshExtras += '<div class="al-card-badges">' + tdUtils.renderMeshBadgesHtml(a, {
-                        badgeClass: 'al-mbadge', maxBadges: 4, showUntextured: true
-                    }) + '</div>';
-                }
+            var g = groupByAssetId.get(a.id);
+            if (!g || g.variants.length <= 1) {
+                html.push(renderSingleCard(a));
+                return;
             }
-            return '<button class="al-card' + (S.selected === a.id ? ' selected' : '') + '" data-asset="' + a.id + '">' +
-                   '<div class="al-thumb">' + thumb + '</div>' +
-                   '<div class="al-card-meta">' +
-                   '<div class="al-card-name" title="' + esc(a.name) + '">' + esc(a.name) + '.' + esc(a.ext) + '</div>' +
-                   '<div class="al-card-sub"><span>' + esc(origin) + '</span><span>' + esc(fmtDate(a.created_at)) + '</span></div>' +
-                   meshExtras +
-                   '</div></button>';
-        }).join('');
+            if (renderedGroupKeys.has(g.key)) return;
+            renderedGroupKeys.add(g.key);
+
+            var expanded = Boolean(S.expandedGroups[g.key]);
+            var hasSelected = g.variants.some(function (v) { return v.id === S.selected; });
+            var badges = tdUtils.renderMeshBadgesHtml(g.combinedAsset, {
+                badgeClass: 'al-mbadge', maxBadges: 4, showUntextured: true
+            });
+            var varHtml = '';
+            if (expanded) {
+                varHtml = '<div class="al-group-variants">' + g.variants.map(function (v) {
+                    var role = tdUtils.variantRoleLabel ? tdUtils.variantRoleLabel(v) : v.name;
+                    return '<button type="button" class="al-var-btn' + (S.selected === v.id ? ' selected' : '') + '" data-asset="' + esc(v.id) + '">' +
+                           '<span>' + esc(role) + '</span><em>' + esc(v.name) + '</em></button>';
+                }).join('') + '</div>';
+            }
+            html.push(
+                '<div class="al-card al-group-card' + (hasSelected ? ' selected' : '') + '">' +
+                '<div class="al-thumb" data-asset="' + esc(g.primary.id) + '"><img loading="lazy" src="' + esc(g.thumbUrl) + '" alt=""></div>' +
+                '<div class="al-card-meta">' +
+                '<div class="al-card-name" data-asset="' + esc(g.primary.id) + '" title="' + esc(g.title) + '">' + esc(g.title) + '</div>' +
+                (g.inputImageName ? '<div class="al-card-sub-img" title="Input image: ' + esc(g.inputImageName) + '">from ' + esc(g.inputImageName) + '</div>' : '') +
+                '<div class="al-card-badges">' + badges + '</div>' +
+                '<button type="button" class="al-group-pill" data-group-toggle="' + esc(g.key) + '">' +
+                g.variants.length + ' variants ' + (expanded ? '▴' : '▾') + '</button>' +
+                varHtml +
+                '</div></div>'
+            );
+        });
+
+        grid.innerHTML = html.join('');
         $('al-empty').style.display = S.assets.length ? 'none' : '';
         $('al-more').style.display = S.assets.length < S.total ? '' : 'none';
     }
@@ -553,10 +612,17 @@
         var meshFilters = $('al-mesh-filters');
         if (meshFilters) {
             meshFilters.addEventListener('click', function (e) {
+                var gb = e.target.closest('[data-mf-group]');
+                if (gb) {
+                    S.groupMeshes = !S.groupMeshes;
+                    gb.classList.toggle('active', S.groupMeshes);
+                    renderGrid();
+                    return;
+                }
                 var b = e.target.closest('[data-mf]');
                 if (!b) return;
                 S.meshFilter = b.dataset.mf || 'all';
-                meshFilters.querySelectorAll('.al-mf-chip').forEach(function (c) {
+                meshFilters.querySelectorAll('[data-mf]').forEach(function (c) {
                     c.classList.toggle('active', c === b);
                 });
                 loadAssets(true).catch(function (err) { toast(err.message, true); });
@@ -574,6 +640,13 @@
         $('al-refresh').addEventListener('click', refreshAssets);
         $('al-more').addEventListener('click', function () { loadAssets(false).catch(function (err) { toast(err.message, true); }); });
         $('al-grid').addEventListener('click', function (e) {
+            var gt = e.target.closest('[data-group-toggle]');
+            if (gt) {
+                var key = gt.dataset.groupToggle;
+                S.expandedGroups[key] = !S.expandedGroups[key];
+                renderGrid();
+                return;
+            }
             var c = e.target.closest('[data-asset]');
             if (c) openDetail(c.dataset.asset);
         });

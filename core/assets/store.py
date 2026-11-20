@@ -490,6 +490,58 @@ def update(asset_id: str, *, name: Optional[str] = None, tags: Optional[Iterable
         return rec
 
 
+def replace_bytes(
+    asset_id: str,
+    data: bytes,
+    *,
+    name: Optional[str] = None,
+    source: Optional[dict] = None,
+    tags: Optional[Iterable[str]] = None,
+    meta: Optional[dict] = None,
+) -> Optional[dict]:
+    """Overwrite an existing asset's bytes in place while preserving lineage and refreshing metadata."""
+    with _lock:
+        rec = get(asset_id)
+        if not rec:
+            return None
+        rec = dict(rec)
+        dest = Path(rec.get("path") or "")
+        if not dest.name:
+            return None
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(dest)
+
+        rec["size_bytes"] = len(data)
+        rec["updated_at"] = utcnow_iso()
+        if name is not None and name.strip():
+            rec["name"] = _safe_name(name)
+        if source:
+            rec["source"] = {**(rec.get("source") or {}), **source}
+        if tags is not None:
+            rec["tags"] = sorted({str(t).strip() for t in tags if str(t).strip()})
+        merged_meta = dict(rec.get("meta") or {})
+        if meta:
+            merged_meta.update(meta)
+        merged_meta["thumb_version"] = int(merged_meta.get("thumb_version") or 0) + 1
+        rec["meta"] = merged_meta
+
+        if rec.get("kind") == "mesh":
+            # Re-render software thumbnail if this asset wasn't explicitly snapshotted via WebGL
+            if merged_meta.get("thumb_source") != "webgl":
+                try:
+                    thumb_path(asset_id).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                enrich_mesh_record(rec, data, save=False, render_thumb=True)
+            else:
+                enrich_mesh_record(rec, data, save=False, render_thumb=False)
+
+        _save(rec)
+        return rec
+
+
 def delete(asset_id: str) -> bool:
     with _lock:
         rec = get(asset_id)

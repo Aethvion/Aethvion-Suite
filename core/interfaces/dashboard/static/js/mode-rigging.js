@@ -11,6 +11,8 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import {
     getMeshInfo,
+    variantRoleLabel,
+    groupMeshAssets,
     renderMeshBadgesHtml,
     matchesMeshFilter,
     getThumbUrl,
@@ -139,43 +141,127 @@ import {
         const geo = mesh.geometry;
         const pos = geo.attributes.position;
         const n = pos.count;
-        const adjSets = Array.from({ length: n }, () => []);
-        const addEdge = (a, b) => {
-            if (a !== b && a >= 0 && b >= 0 && a < n && b < n) {
-                adjSets[a].push(b);
-                adjSets[b].push(a);
+        const worldBind = new Float32Array(n * 3);
+        const mw = mesh.matrixWorld;
+        const vTmp = new THREE.Vector3();
+
+        let minY = Infinity, maxY = -Infinity;
+        for (let i = 0; i < n; i++) {
+            vTmp.fromBufferAttribute(pos, i).applyMatrix4(mw);
+            const o3 = i * 3;
+            worldBind[o3] = vTmp.x;
+            worldBind[o3 + 1] = vTmp.y;
+            worldBind[o3 + 2] = vTmp.z;
+            if (vTmp.y < minY) minY = vTmp.y;
+            if (vTmp.y > maxY) maxY = vTmp.y;
+        }
+
+        // Weld coincident UV-seam vertices by quantized world coordinate
+        const charH = (Number.isFinite(minY) && Number.isFinite(maxY)) ? Math.max(0.25, maxY - minY) : 1.75;
+        const invScale = 2000.0 / charH;
+        const origToUnique = new Int32Array(n);
+        const uniqueToOrigs = [];
+        const uniqueWorldList = [];
+        const keyToUid = new Map();
+
+        for (let i = 0; i < n; i++) {
+            const o3 = i * 3;
+            const kx = Math.round(worldBind[o3] * invScale);
+            const ky = Math.round(worldBind[o3 + 1] * invScale);
+            const kz = Math.round(worldBind[o3 + 2] * invScale);
+            const key = `${kx}_${ky}_${kz}`;
+            let uid = keyToUid.get(key);
+            if (uid === undefined) {
+                uid = uniqueToOrigs.length;
+                keyToUid.set(key, uid);
+                uniqueToOrigs.push([i]);
+                uniqueWorldList.push(worldBind[o3], worldBind[o3 + 1], worldBind[o3 + 2]);
+            } else {
+                uniqueToOrigs[uid].push(i);
+            }
+            origToUnique[i] = uid;
+        }
+
+        const uniqueCount = uniqueToOrigs.length;
+        const uniqueWorldBind = new Float32Array(uniqueWorldList);
+        const uniqueNormals = new Float32Array(uniqueCount * 3);
+        const adjSets = Array.from({ length: uniqueCount }, () => []);
+
+        const addEdge = (ua, ub) => {
+            if (ua !== ub && ua >= 0 && ub >= 0 && ua < uniqueCount && ub < uniqueCount) {
+                adjSets[ua].push(ub);
+                adjSets[ub].push(ua);
             }
         };
+        const accumTri = (a, b, c) => {
+            const ua = origToUnique[a], ub = origToUnique[b], uc = origToUnique[c];
+            addEdge(ua, ub);
+            addEdge(ub, uc);
+            addEdge(uc, ua);
+            const a3 = ua * 3, b3 = ub * 3, c3 = uc * 3;
+            const e1x = uniqueWorldBind[b3] - uniqueWorldBind[a3];
+            const e1y = uniqueWorldBind[b3 + 1] - uniqueWorldBind[a3 + 1];
+            const e1z = uniqueWorldBind[b3 + 2] - uniqueWorldBind[a3 + 2];
+            const e2x = uniqueWorldBind[c3] - uniqueWorldBind[a3];
+            const e2y = uniqueWorldBind[c3 + 1] - uniqueWorldBind[a3 + 1];
+            const e2z = uniqueWorldBind[c3 + 2] - uniqueWorldBind[a3 + 2];
+            const nx = e1y * e2z - e1z * e2y;
+            const ny = e1z * e2x - e1x * e2z;
+            const nz = e1x * e2y - e1y * e2x;
+            uniqueNormals[a3] += nx; uniqueNormals[a3 + 1] += ny; uniqueNormals[a3 + 2] += nz;
+            uniqueNormals[b3] += nx; uniqueNormals[b3 + 1] += ny; uniqueNormals[b3 + 2] += nz;
+            uniqueNormals[c3] += nx; uniqueNormals[c3 + 1] += ny; uniqueNormals[c3 + 2] += nz;
+        };
+
         const idx = geo.index;
         if (idx) {
             const arr = idx.array;
             for (let i = 0; i + 2 < arr.length; i += 3) {
-                addEdge(arr[i], arr[i + 1]);
-                addEdge(arr[i + 1], arr[i + 2]);
-                addEdge(arr[i + 2], arr[i]);
+                accumTri(arr[i], arr[i + 1], arr[i + 2]);
             }
         } else {
             for (let i = 0; i + 2 < n; i += 3) {
-                addEdge(i, i + 1);
-                addEdge(i + 1, i + 2);
-                addEdge(i + 2, i);
+                accumTri(i, i + 1, i + 2);
             }
         }
+
+        for (let u = 0; u < uniqueCount; u++) {
+            const u3 = u * 3;
+            const len = Math.hypot(uniqueNormals[u3], uniqueNormals[u3 + 1], uniqueNormals[u3 + 2]);
+            if (len > 1e-8) {
+                uniqueNormals[u3] /= len;
+                uniqueNormals[u3 + 1] /= len;
+                uniqueNormals[u3 + 2] /= len;
+            } else {
+                uniqueNormals[u3 + 1] = 1;
+            }
+        }
+
         const uniqueLists = adjSets.map((nbrs) => Array.from(new Set(nbrs)));
         let total = 0;
         for (const l of uniqueLists) total += l.length;
-        const offsets = new Int32Array(n + 1);
+        const offsets = new Int32Array(uniqueCount + 1);
         const neighbors = new Int32Array(total);
         let cur = 0;
-        for (let i = 0; i < n; i++) {
-            offsets[i] = cur;
-            const list = uniqueLists[i];
+        for (let u = 0; u < uniqueCount; u++) {
+            offsets[u] = cur;
+            const list = uniqueLists[u];
             for (let k = 0; k < list.length; k++) {
                 neighbors[cur++] = list[k];
             }
         }
-        offsets[n] = cur;
-        return { offsets, neighbors };
+        offsets[uniqueCount] = cur;
+
+        return {
+            worldBind,
+            uniqueCount,
+            origToUnique,
+            uniqueToOrigs,
+            uniqueWorldBind,
+            uniqueNormals,
+            offsets,
+            neighbors,
+        };
     }
 
     const ModeRigging = {
@@ -209,6 +295,8 @@ import {
             assetCatalog: [],
             assetSearch: '',
             assetFilter: 'all',
+            groupAssets: true,
+            expandedGroups: new Set(),
             loadedAssetName: '',
             currentAssetMeta: null,
             thumbCaptureTimer: null,
@@ -409,10 +497,16 @@ import {
             const filtersEl = document.getElementById('rg-asset-filters');
             if (filtersEl) {
                 filtersEl.addEventListener('click', (e) => {
-                    const btn = e.target.closest('.rg-fchip');
+                    if (e.target.closest('#rg-toggle-grouped')) {
+                        this.state.groupAssets = !this.state.groupAssets;
+                        document.getElementById('rg-toggle-grouped')?.classList.toggle('active', this.state.groupAssets);
+                        this.renderAssetList();
+                        return;
+                    }
+                    const btn = e.target.closest('[data-filter]');
                     if (!btn) return;
                     this.state.assetFilter = btn.dataset.filter || 'all';
-                    filtersEl.querySelectorAll('.rg-fchip').forEach((b) => {
+                    filtersEl.querySelectorAll('[data-filter]').forEach((b) => {
                         b.classList.toggle('active', b === btn);
                     });
                     this.renderAssetList();
@@ -603,7 +697,7 @@ import {
             });
             on('rg-wp-undo', 'click', () => this.undoWeightStroke());
             on('rg-wp-redo', 'click', () => this.redoWeightStroke());
-            on('rg-wp-smooth-all', 'click', () => this.runAutoWeights('smooth_only'));
+            on('rg-wp-smooth-all', 'click', () => this.smoothAllWeightsClient(2));
             on('rg-wp-norm-all', 'click', () => this.normalizeAllWeights());
             on('rg-wp-auto-geo', 'click', () => this.runAutoWeights('geodesic'));
             on('rg-wp-auto-blender', 'click', () => this.runAutoWeights('blender_heat'));
@@ -776,6 +870,33 @@ import {
             }
         },
 
+        expandGroupForAsset(assetId) {
+            if (!assetId) return;
+            const groups = groupMeshAssets(this.state.assetCatalog || []);
+            const found = groups.find((g) => g.variants.some((v) => v.id === assetId));
+            if (found) this.state.expandedGroups.add(found.key);
+        },
+
+        async deleteAssetFromList(assetId, assetName, ev) {
+            if (ev) ev.stopPropagation();
+            if (!assetId) return;
+            const ok = window.confirm(`Delete '${assetName || assetId}' permanently from the Asset Library?`);
+            if (!ok) return;
+            try {
+                const res = await fetch(`/api/assets/${encodeURIComponent(assetId)}`, { method: 'DELETE' });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                window.showToast?.(`Deleted '${assetName || assetId}'.`, 'info');
+                if (this.state.currentAssetId === assetId) {
+                    this.clearModel();
+                    this.state.currentAssetId = null;
+                    this.state.currentUrl = null;
+                }
+                await this.loadAssetList();
+            } catch (err) {
+                window.showToast?.(`Delete failed: ${err.message}`, 'error');
+            }
+        },
+
         renderAssetList() {
             const listEl = document.getElementById('rg-asset-list');
             if (!listEl) return;
@@ -787,16 +908,16 @@ import {
                 return;
             }
             listEl.innerHTML = '';
-            items.forEach((a) => {
+
+            const renderFlatCard = (a) => {
                 const info = getMeshInfo(a);
-                const btn = document.createElement('button');
-                btn.type = 'button';
-                btn.className = `rg-asset-card${a.id === this.state.currentAssetId ? ' active' : ''}`;
-                btn.dataset.assetId = a.id;
+                const card = document.createElement('div');
+                card.className = `rg-asset-card${a.id === this.state.currentAssetId ? ' active' : ''}`;
+                card.dataset.assetId = a.id;
 
                 const subText = info.inputImageName
                     ? `from ${info.inputImageName}`
-                    : (info.model || a.source || `${info.format} mesh`);
+                    : (info.model || a.source?.endpoint || `${info.format} mesh`);
                 const thumbUrl = getThumbUrl(a);
                 const badgesHtml = renderMeshBadgesHtml(a, {
                     badgeClass: 'rg-mbadge',
@@ -804,19 +925,119 @@ import {
                     showUntextured: true,
                 });
 
-                btn.innerHTML = `
+                card.innerHTML = `
                     <img class="rg-card-thumb" src="${escHtml(thumbUrl)}" alt="" loading="lazy">
                     <div class="rg-card-body">
                         <div class="rg-card-title" title="${escHtml(a.name || a.id)}">${escHtml(a.name || a.id)}</div>
                         <div class="rg-card-sub" title="${escHtml(subText)}">${escHtml(subText)}</div>
                         <div class="rg-meta-badges">${badgesHtml}</div>
                     </div>
+                    <button type="button" class="rg-card-del" title="Delete variant"><i class="fas fa-trash"></i></button>
                 `;
-                btn.addEventListener('click', () => {
+                card.querySelector('.rg-card-del')?.addEventListener('click', (ev) =>
+                    this.deleteAssetFromList(a.id, a.name, ev)
+                );
+                card.addEventListener('click', () => {
                     this.loadMeshFromDescriptor({ assetId: a.id, name: a.name || a.id, asset: a });
                 });
-                listEl.appendChild(btn);
+                return card;
+            };
+
+            if (!this.state.groupAssets) {
+                items.forEach((a) => listEl.appendChild(renderFlatCard(a)));
+                return;
+            }
+
+            const groups = groupMeshAssets(items);
+            groups.forEach((g) => {
+                if (g.variants.length === 1) {
+                    listEl.appendChild(renderFlatCard(g.primary));
+                    return;
+                }
+
+                const hasActive = g.variants.some((v) => v.id === this.state.currentAssetId);
+                const isExpanded = this.state.expandedGroups.has(g.key);
+                const wrap = document.createElement('div');
+                wrap.className = `rg-group-wrap${isExpanded ? ' expanded' : ''}${hasActive ? ' has-active' : ''}`;
+
+                const subText = g.inputImageName
+                    ? `from ${g.inputImageName}`
+                    : (getMeshInfo(g.primary).model || `${g.variants.length} variants`);
+                const badgesHtml = renderMeshBadgesHtml(g.combinedAsset, {
+                    badgeClass: 'rg-mbadge',
+                    maxBadges: 4,
+                    showUntextured: true,
+                });
+
+                const hdr = document.createElement('button');
+                hdr.type = 'button';
+                hdr.className = 'rg-group-hdr';
+                hdr.innerHTML = `
+                    <img class="rg-card-thumb" src="${escHtml(g.thumbUrl)}" alt="" loading="lazy">
+                    <div class="rg-card-body">
+                        <div class="rg-group-top">
+                            <div class="rg-card-title" title="${escHtml(g.title)}">${escHtml(g.title)}</div>
+                            <span class="rg-group-count">${g.variants.length}</span>
+                            <i class="fas fa-chevron-right rg-group-chev"></i>
+                        </div>
+                        <div class="rg-card-sub" title="${escHtml(subText)}">${escHtml(subText)}</div>
+                        <div class="rg-meta-badges">${badgesHtml}</div>
+                    </div>
+                `;
+                hdr.addEventListener('click', () => {
+                    if (this.state.expandedGroups.has(g.key)) {
+                        this.state.expandedGroups.delete(g.key);
+                    } else {
+                        this.state.expandedGroups.add(g.key);
+                    }
+                    this.renderAssetList();
+                });
+                wrap.appendChild(hdr);
+
+                if (isExpanded) {
+                    const kidsEl = document.createElement('div');
+                    kidsEl.className = 'rg-group-children';
+                    g.variants.forEach((v) => {
+                        const row = document.createElement('div');
+                        row.className = `rg-variant-row${v.id === this.state.currentAssetId ? ' active' : ''}`;
+                        row.dataset.assetId = v.id;
+                        const role = variantRoleLabel(v);
+                        const vBadges = renderMeshBadgesHtml(v, {
+                            badgeClass: 'rg-mbadge',
+                            maxBadges: 2,
+                            showUntextured: false,
+                        });
+                        row.innerHTML = `
+                            <div class="rg-var-info">
+                                <span class="rg-var-role">${escHtml(role)}</span>
+                                <span class="rg-var-name" title="${escHtml(v.name || v.id)}">${escHtml(v.name || v.id)}</span>
+                            </div>
+                            <div class="rg-meta-badges">${vBadges}</div>
+                            <button type="button" class="rg-var-del" title="Delete variant"><i class="fas fa-trash"></i></button>
+                        `;
+                        row.querySelector('.rg-var-del')?.addEventListener('click', (ev) =>
+                            this.deleteAssetFromList(v.id, v.name, ev)
+                        );
+                        row.addEventListener('click', () => {
+                            this.loadMeshFromDescriptor({ assetId: v.id, name: v.name || v.id, asset: v });
+                        });
+                        kidsEl.appendChild(row);
+                    });
+                    wrap.appendChild(kidsEl);
+                }
+
+                listEl.appendChild(wrap);
             });
+        },
+
+        shouldOverwriteCurrent(action = 'weights') {
+            if (!this.state.currentAssetId) return false;
+            if (document.getElementById('rg-save-as-new')?.checked) return false;
+            if (this.getCustomOutputName() !== null) return false;
+            if (action === 'autorig') {
+                return Boolean(this.state.bones && this.state.bones.length > 0);
+            }
+            return true;
         },
 
         getCustomOutputName() {
@@ -873,7 +1094,7 @@ import {
                 if (manual) window.showToast?.('Load a saved Asset Library 3D model first.', 'warn');
                 return;
             }
-            const helpers = [s.skeletonHelper, s.boneEditGroup, s.brushCursor, s.transformControls].filter(Boolean);
+            const helpers = [s.skeletonHelper, s.boneEditGroup, s.brushCursor, s.transform].filter(Boolean);
             const prevVis = helpers.map((h) => h.visible);
             let dataUrl = null;
             try {
@@ -911,7 +1132,7 @@ import {
             reader.readAsDataURL(file);
         },
 
-        async loadMeshFromDescriptor(desc, preserveMode = null) {
+        async loadMeshFromDescriptor(desc, preserveMode = null, opts = {}) {
             if (!desc) return;
             if (!this.state.initialized) {
                 window._pendingRiggingMesh = desc;
@@ -950,9 +1171,8 @@ import {
                 const snapBtn = document.getElementById('rg-btn-snap-thumb');
                 if (snapBtn) snapBtn.disabled = !assetId;
 
-                document.querySelectorAll('#rg-asset-list .rg-asset-card').forEach((card) => {
-                    card.classList.toggle('active', Boolean(assetId && card.dataset.assetId === assetId));
-                });
+                if (assetId) this.expandGroupForAsset(assetId);
+                this.renderAssetList();
 
                 const inspectRes = await fetch('/api/rigging/inspect', {
                     method: 'POST',
@@ -971,8 +1191,11 @@ import {
                 this.state.landmarks = inspectData.landmarks;
                 this.state.editableBones = [];
 
-                const gltfSource = url || meshBase64;
-                await this.loadIntoViewport(gltfSource, inspectData, Boolean(preserveMode));
+                let gltfSource = url || meshBase64;
+                if (url && url.startsWith('/api/assets/')) {
+                    gltfSource = `${url}${url.includes('?') ? '&' : '?'}_v=${Date.now()}`;
+                }
+                await this.loadIntoViewport(gltfSource, inspectData, Boolean(preserveMode), opts);
 
                 if (assetId && this.state.currentAssetMeta?.thumb_source !== 'webgl') {
                     this.scheduleAutoThumbCapture(assetId);
@@ -993,7 +1216,24 @@ import {
             }
         },
 
-        loadIntoViewport(sourceUrl, inspectData, skipAutoPlay = false) {
+        loadIntoViewport(sourceUrl, inspectData, skipAutoPlay = false, opts = {}) {
+            const s = this.state;
+            let savedCam = null;
+            if (opts.preserveCamera && s.modelRoot && s.camera && s.controls) {
+                savedCam = {
+                    pos: s.camera.position.clone(),
+                    target: s.controls.target.clone(),
+                };
+            }
+            let savedAnim = null;
+            if (opts.preserveAnim && s.animations.length) {
+                savedAnim = {
+                    clipName: s.activeAction?.getClip()?.name || null,
+                    time: s.activeAction?.time || 0,
+                    playing: Boolean(s.playing),
+                };
+            }
+
             return new Promise((resolve, reject) => {
                 this.clearModel();
                 this.state.loader.load(
@@ -1076,9 +1316,27 @@ import {
                         this.renderBoneTree();
                         this.updateTelemetry(inspectData);
                         this.applyMaterialFlags();
-                        this.fitCameraToModel();
 
-                        if (!skipAutoPlay && this.state.animations.length > 0) {
+                        if (savedCam) {
+                            this.state.camera.position.copy(savedCam.pos);
+                            this.state.controls.target.copy(savedCam.target);
+                            this.state.controls.update();
+                        } else {
+                            this.fitCameraToModel();
+                        }
+
+                        if (savedAnim && this.state.animations.length > 0) {
+                            let targetIdx = this.state.animations.findIndex((c) => c.name === savedAnim.clipName);
+                            if (targetIdx < 0) targetIdx = 0;
+                            const animSel = document.getElementById('rg-anim-select');
+                            if (animSel) animSel.value = String(targetIdx);
+                            this.playClipByIndex(targetIdx, savedAnim.playing);
+                            if (this.state.activeAction && this.state.mixer) {
+                                this.state.activeAction.time = savedAnim.time;
+                                this.state.mixer.update(0);
+                                this.syncScrubberFromAction();
+                            }
+                        } else if (!skipAutoPlay && this.state.animations.length > 0) {
                             this.playClipByIndex(0, true);
                         }
                         resolve();
@@ -1549,23 +1807,10 @@ import {
 
         enterWeightPaint() {
             const s = this.state;
-            if (s.playing) this.pauseAnimation();
 
             s.skinnedMeshes.forEach((mesh) => {
                 if (!s.meshCache.has(mesh)) {
-                    const adj = buildVertexAdjacency(mesh);
-                    const posAttr = mesh.geometry.attributes.position;
-                    const vCount = posAttr.count;
-                    const worldBind = new Float32Array(vCount * 3);
-                    const mw = mesh.matrixWorld;
-                    const vTmp = new THREE.Vector3();
-                    for (let i = 0; i < vCount; i++) {
-                        vTmp.fromBufferAttribute(posAttr, i).applyMatrix4(mw);
-                        worldBind[i * 3] = vTmp.x;
-                        worldBind[i * 3 + 1] = vTmp.y;
-                        worldBind[i * 3 + 2] = vTmp.z;
-                    }
-                    s.meshCache.set(mesh, { ...adj, worldBind });
+                    s.meshCache.set(mesh, buildVertexAdjacency(mesh));
                 }
 
                 if (!s.origMaterials.has(mesh)) {
@@ -1696,7 +1941,18 @@ import {
             return w;
         },
 
-        setVertexBoneWeight(jAttr, wAttr, vIdx, boneIdx, newW, autoNormalize) {
+        getFallbackBoneIndex(mesh, boneIdx) {
+            const skBones = mesh.skeleton?.bones || this.state.bones;
+            const bone = skBones[boneIdx];
+            if (bone?.parent) {
+                const pIdx = skBones.indexOf(bone.parent);
+                if (pIdx >= 0 && pIdx !== boneIdx) return pIdx;
+            }
+            if (boneIdx !== 0 && skBones.length > 0) return 0;
+            return skBones.length > 1 ? 1 : -1;
+        },
+
+        setVertexBoneWeight(jAttr, wAttr, vIdx, boneIdx, newW, autoNormalize, fallbackBoneIdx = -1) {
             const clamped = Math.max(0, Math.min(1, newW));
             const slots = [
                 [jAttr.getX(vIdx), wAttr.getX(vIdx)],
@@ -1713,11 +1969,16 @@ import {
                 map.set(ji, acc);
                 otherSum += wi;
             }
-            if (autoNormalize && otherSum > 1e-6) {
-                const remain = Math.max(0, 1 - clamped);
-                const ratio = remain / otherSum;
-                for (const [ji, wi] of map.entries()) {
-                    map.set(ji, wi * ratio);
+            if (autoNormalize) {
+                if (otherSum > 1e-6) {
+                    const remain = Math.max(0, 1 - clamped);
+                    const ratio = remain / otherSum;
+                    for (const [ji, wi] of map.entries()) {
+                        map.set(ji, wi * ratio);
+                    }
+                } else if (clamped < 1.0 - 1e-5 && fallbackBoneIdx >= 0 && fallbackBoneIdx !== boneIdx) {
+                    // Allow subtracting from 100%-bound vertices by transferring remainder to parent bone
+                    map.set(fallbackBoneIdx, 1.0 - clamped);
                 }
             }
             if (clamped > 1e-5) {
@@ -1725,7 +1986,7 @@ import {
             }
             const sorted = Array.from(map.entries()).filter(([, w]) => w > 1e-5).sort((a, b) => b[1] - a[1]).slice(0, 4);
             if (!sorted.length) {
-                sorted.push([0, 1.0]);
+                sorted.push([fallbackBoneIdx >= 0 ? fallbackBoneIdx : 0, 1.0]);
             }
             if (autoNormalize) {
                 let s = sorted.reduce((acc, p) => acc + p[1], 0);
@@ -1744,7 +2005,7 @@ import {
             if (!mesh || !face || !mesh.isSkinnedMesh) return null;
             const cache = this.state.meshCache.get(mesh);
             if (!cache) return null;
-            const { worldBind } = cache;
+            const { worldBind, uniqueNormals, origToUnique } = cache;
 
             const vA = new THREE.Vector3(), vB = new THREE.Vector3(), vC = new THREE.Vector3();
             const getPos = (idx, out) => {
@@ -1769,12 +2030,27 @@ import {
             const by = worldBind[a3 + 1] * bary.x + worldBind[b3 + 1] * bary.y + worldBind[c3 + 1] * bary.z;
             const bz = worldBind[a3 + 2] * bary.x + worldBind[b3 + 2] * bary.y + worldBind[c3 + 2] * bary.z;
 
+            // Bind-space surface normal for surface-constrained geodesic brush
+            const bindNormal = new THREE.Vector3(0, 1, 0);
+            if (uniqueNormals && origToUnique) {
+                const ua = origToUnique[face.a] * 3;
+                const ub = origToUnique[face.b] * 3;
+                const uc = origToUnique[face.c] * 3;
+                bindNormal.set(
+                    uniqueNormals[ua] + uniqueNormals[ub] + uniqueNormals[uc],
+                    uniqueNormals[ua + 1] + uniqueNormals[ub + 1] + uniqueNormals[uc + 1],
+                    uniqueNormals[ua + 2] + uniqueNormals[ub + 2] + uniqueNormals[uc + 2]
+                );
+                if (bindNormal.lengthSq() > 1e-8) bindNormal.normalize();
+                else bindNormal.set(0, 1, 0);
+            }
+
             // Posed world normal for brush ring alignment
             const nrm = vB.clone().sub(vA).cross(vC.clone().sub(vA));
             if (nrm.lengthSq() > 1e-10) nrm.normalize();
             else nrm.set(0, 1, 0);
 
-            return { bindPoint: new THREE.Vector3(bx, by, bz), normal: nrm };
+            return { bindPoint: new THREE.Vector3(bx, by, bz), bindNormal, normal: nrm, hitMesh: mesh, hitFace: face };
         },
 
         paintAtHit(hit) {
@@ -1784,22 +2060,24 @@ import {
             const info = this.computeBindHitFromPosedHit(hit);
             if (!info) return;
 
-            const { bindPoint } = info;
+            const { bindPoint, bindNormal, hitMesh, hitFace } = info;
             const r = s.wpRadius;
             const r2 = r * r;
             const strength = s.wpStrength;
             const mode = s.wpMode;
             const autoNorm = Boolean(document.getElementById('rg-wp-normalize')?.checked ?? true);
             const mirror = Boolean(document.getElementById('rg-wp-mirror')?.checked ?? true);
+            const useSurface = Boolean(document.getElementById('rg-wp-surface')?.checked ?? true);
 
             const rootBone = s.bones[0];
             const rootWorld = new THREE.Vector3();
             if (rootBone) rootBone.getWorldPosition(rootWorld);
             const cx = rootWorld.x;
             const mirrorPoint = new THREE.Vector3(2 * cx - bindPoint.x, bindPoint.y, bindPoint.z);
+            const mirrorNormal = new THREE.Vector3(-bindNormal.x, bindNormal.y, bindNormal.z);
             const oppName = mirrorBoneName(bone.name);
 
-            const paintPass = (targetBone, centerPt) => {
+            const paintPass = (targetBone, centerPt, surfNormal, isMirrorPass) => {
                 const rgb = [0, 0, 0];
                 s.skinnedMeshes.forEach((mesh) => {
                     const skBones = mesh.skeleton?.bones || s.bones;
@@ -1807,37 +2085,115 @@ import {
                     if (boneIdx < 0) boneIdx = skBones.findIndex((b) => b.name === targetBone.name);
                     if (boneIdx < 0) return;
 
-                    const cache = s.meshCache.get(mesh);
+                    let cache = s.meshCache.get(mesh);
+                    if (!cache) {
+                        cache = buildVertexAdjacency(mesh);
+                        s.meshCache.set(mesh, cache);
+                    }
                     const jAttr = mesh.geometry.attributes.skinIndex;
                     const wAttr = mesh.geometry.attributes.skinWeight;
                     const colAttr = mesh.geometry.attributes.color;
                     if (!cache || !jAttr || !wAttr) return;
 
-                    const { worldBind, offsets, neighbors } = cache;
-                    const n = mesh.geometry.attributes.position.count;
+                    const { uniqueCount, origToUnique, uniqueToOrigs, uniqueWorldBind, uniqueNormals, offsets, neighbors } = cache;
+                    const fallbackIdx = this.getFallbackBoneIndex(mesh, boneIdx);
                     const px = centerPt.x, py = centerPt.y, pz = centerPt.z;
+                    const nx = surfNormal.x, ny = surfNormal.y, nz = surfNormal.z;
 
-                    // Pre-read current weights if smooth brush
-                    let oldWeights = null;
+                    // Gather affected unique vertices (connected geodesic BFS or 3D sphere)
+                    const affected = [];
+                    if (useSurface) {
+                        const seeds = [];
+                        if (!isMirrorPass && hitMesh === mesh && hitFace) {
+                            seeds.push(origToUnique[hitFace.a], origToUnique[hitFace.b], origToUnique[hitFace.c]);
+                        } else {
+                            let bestU = -1;
+                            let bestD2 = r2 * 1.44;
+                            for (let u = 0; u < uniqueCount; u++) {
+                                const u3 = u * 3;
+                                const dx = uniqueWorldBind[u3] - px;
+                                const dy = uniqueWorldBind[u3 + 1] - py;
+                                const dz = uniqueWorldBind[u3 + 2] - pz;
+                                const d2 = dx * dx + dy * dy + dz * dz;
+                                if (d2 < bestD2) {
+                                    bestD2 = d2;
+                                    bestU = u;
+                                }
+                            }
+                            if (bestU >= 0) seeds.push(bestU);
+                        }
+
+                        const maxGeo = r * 1.45;
+                        const visitedDist = new Map();
+                        const queue = [];
+                        seeds.forEach((su) => {
+                            if (su < 0 || su >= uniqueCount || visitedDist.has(su)) return;
+                            visitedDist.set(su, 0);
+                            queue.push(su);
+                        });
+                        let head = 0;
+                        while (head < queue.length) {
+                            const u = queue[head++];
+                            const gDist = visitedDist.get(u);
+                            const u3 = u * 3;
+                            const ux = uniqueWorldBind[u3], uy = uniqueWorldBind[u3 + 1], uz = uniqueWorldBind[u3 + 2];
+                            const d2 = (ux - px) * (ux - px) + (uy - py) * (uy - py) + (uz - pz) * (uz - pz);
+                            if (d2 < r2) {
+                                affected.push([u, Math.sqrt(d2)]);
+                            }
+                            const s0 = offsets[u], s1 = offsets[u + 1];
+                            for (let k = s0; k < s1; k++) {
+                                const v = neighbors[k];
+                                const v3 = v * 3;
+                                const vx = uniqueWorldBind[v3], vy = uniqueWorldBind[v3 + 1], vz = uniqueWorldBind[v3 + 2];
+                                const vd2 = (vx - px) * (vx - px) + (vy - py) * (vy - py) + (vz - pz) * (vz - pz);
+                                if (vd2 >= r2 * 1.15) continue;
+                                const nDot = uniqueNormals[v3] * nx + uniqueNormals[v3 + 1] * ny + uniqueNormals[v3 + 2] * nz;
+                                if (nDot < -0.25) continue;
+                                const elen = Math.hypot(vx - ux, vy - uy, vz - uz);
+                                const ng = gDist + elen;
+                                if (ng <= maxGeo && ng < (visitedDist.get(v) ?? Infinity)) {
+                                    visitedDist.set(v, ng);
+                                    queue.push(v);
+                                }
+                            }
+                        }
+                    } else {
+                        for (let u = 0; u < uniqueCount; u++) {
+                            const u3 = u * 3;
+                            const dx = uniqueWorldBind[u3] - px;
+                            const dy = uniqueWorldBind[u3 + 1] - py;
+                            const dz = uniqueWorldBind[u3 + 2] - pz;
+                            const d2 = dx * dx + dy * dy + dz * dz;
+                            if (d2 < r2) affected.push([u, Math.sqrt(d2)]);
+                        }
+                    }
+
+                    if (!affected.length) return;
+
+                    let oldUniqueW = null;
                     if (mode === 'smooth') {
-                        oldWeights = new Float32Array(n);
-                        for (let i = 0; i < n; i++) {
-                            oldWeights[i] = this.getBoneWeight(jAttr, wAttr, i, boneIdx);
+                        oldUniqueW = new Map();
+                        for (const [u] of affected) {
+                            const rep = uniqueToOrigs[u][0];
+                            oldUniqueW.set(u, this.getBoneWeight(jAttr, wAttr, rep, boneIdx));
+                            const s0 = offsets[u], s1 = offsets[u + 1];
+                            for (let k = s0; k < s1; k++) {
+                                const nb = neighbors[k];
+                                if (!oldUniqueW.has(nb)) {
+                                    oldUniqueW.set(nb, this.getBoneWeight(jAttr, wAttr, uniqueToOrigs[nb][0], boneIdx));
+                                }
+                            }
                         }
                     }
 
                     const activeColorUpdate = targetBone === bone;
-                    for (let i = 0; i < n; i++) {
-                        const off3 = i * 3;
-                        const dx = worldBind[off3] - px;
-                        const dy = worldBind[off3 + 1] - py;
-                        const dz = worldBind[off3 + 2] - pz;
-                        const d2 = dx * dx + dy * dy + dz * dz;
-                        if (d2 >= r2) continue;
-
-                        const fall = 1 - Math.sqrt(d2) / r;
+                    for (const [u, dist] of affected) {
+                        const fall = 1 - dist / r;
                         const eff = fall * fall * strength;
-                        const curW = this.getBoneWeight(jAttr, wAttr, i, boneIdx);
+                        const origList = uniqueToOrigs[u];
+                        const rep = origList[0];
+                        const curW = this.getBoneWeight(jAttr, wAttr, rep, boneIdx);
                         let nextW = curW;
 
                         if (mode === 'add') {
@@ -1846,23 +2202,35 @@ import {
                             nextW = curW - eff;
                         } else if (mode === 'set') {
                             nextW = curW + (s.wpTarget - curW) * Math.min(1, eff * 1.6);
-                        } else if (mode === 'smooth' && oldWeights) {
-                            const s0 = offsets[i], s1 = offsets[i + 1];
+                        } else if (mode === 'smooth' && oldUniqueW) {
+                            const s0 = offsets[u], s1 = offsets[u + 1];
                             if (s1 > s0) {
                                 let sum = 0;
-                                for (let k = s0; k < s1; k++) sum += oldWeights[neighbors[k]];
+                                for (let k = s0; k < s1; k++) sum += oldUniqueW.get(neighbors[k]) || 0;
                                 const avg = sum / (s1 - s0);
                                 nextW = curW + (avg - curW) * Math.min(1, eff * 1.4);
                             }
                         }
 
-                        this.setVertexBoneWeight(jAttr, wAttr, i, boneIdx, nextW, autoNorm);
-                        if (activeColorUpdate && colAttr) {
-                            const updatedW = this.getBoneWeight(jAttr, wAttr, i, boneIdx);
-                            weightToRgb(updatedW, rgb);
-                            colAttr.array[off3] = rgb[0];
-                            colAttr.array[off3 + 1] = rgb[1];
-                            colAttr.array[off3 + 2] = rgb[2];
+                        this.setVertexBoneWeight(jAttr, wAttr, rep, boneIdx, nextW, autoNorm, fallbackIdx);
+                        const jx = jAttr.getX(rep), jy = jAttr.getY(rep), jz = jAttr.getZ(rep), jw = jAttr.getW(rep);
+                        const wx = wAttr.getX(rep), wy = wAttr.getY(rep), wz = wAttr.getZ(rep), ww = wAttr.getW(rep);
+                        const updatedW = activeColorUpdate ? this.getBoneWeight(jAttr, wAttr, rep, boneIdx) : 0;
+                        if (activeColorUpdate) weightToRgb(updatedW, rgb);
+
+                        // Scatter identical skin weights + heatmap color to all coincident UV-seam vertices
+                        for (let m = 0; m < origList.length; m++) {
+                            const oi = origList[m];
+                            if (oi !== rep) {
+                                jAttr.setXYZW(oi, jx, jy, jz, jw);
+                                wAttr.setXYZW(oi, wx, wy, wz, ww);
+                            }
+                            if (activeColorUpdate && colAttr) {
+                                const o3 = oi * 3;
+                                colAttr.array[o3] = rgb[0];
+                                colAttr.array[o3 + 1] = rgb[1];
+                                colAttr.array[o3 + 2] = rgb[2];
+                            }
                         }
                     }
                     jAttr.needsUpdate = true;
@@ -1871,14 +2239,108 @@ import {
                 });
             };
 
-            paintPass(bone, bindPoint);
+            paintPass(bone, bindPoint, bindNormal, false);
             if (mirror) {
                 const oppBone = oppName ? s.bones.find((b) => b.name === oppName) : bone;
                 if (oppBone) {
-                    paintPass(oppBone, mirrorPoint);
+                    paintPass(oppBone, mirrorPoint, mirrorNormal, true);
                     if (oppBone !== bone) this.refreshWeightHeatmap();
                 }
             }
+        },
+
+        smoothAllWeightsClient(iterations = 2) {
+            const s = this.state;
+            if (!s.skinnedMeshes.length) return;
+            s.wpUndoStack.push(this.captureWeightSnapshot());
+            if (s.wpUndoStack.length > 25) s.wpUndoStack.shift();
+            s.wpRedoStack = [];
+
+            s.skinnedMeshes.forEach((mesh) => {
+                let cache = s.meshCache.get(mesh);
+                if (!cache) {
+                    cache = buildVertexAdjacency(mesh);
+                    s.meshCache.set(mesh, cache);
+                }
+                const { uniqueCount, origToUnique, uniqueToOrigs, offsets, neighbors } = cache;
+                const jAttr = mesh.geometry.attributes.skinIndex;
+                const wAttr = mesh.geometry.attributes.skinWeight;
+                const nBones = Math.max(1, (mesh.skeleton?.bones || s.bones).length);
+                const nOrig = mesh.geometry.attributes.position.count;
+
+                let dense = new Float32Array(uniqueCount * nBones);
+                const counts = new Int32Array(uniqueCount);
+                for (let i = 0; i < nOrig; i++) {
+                    const u = origToUnique[i];
+                    counts[u]++;
+                    const base = u * nBones;
+                    const j0 = jAttr.getX(i), j1 = jAttr.getY(i), j2 = jAttr.getZ(i), j3 = jAttr.getW(i);
+                    const w0 = wAttr.getX(i), w1 = wAttr.getY(i), w2 = wAttr.getZ(i), w3 = wAttr.getW(i);
+                    if (w0 > 0 && j0 < nBones) dense[base + j0] += w0;
+                    if (w1 > 0 && j1 < nBones) dense[base + j1] += w1;
+                    if (w2 > 0 && j2 < nBones) dense[base + j2] += w2;
+                    if (w3 > 0 && j3 < nBones) dense[base + j3] += w3;
+                }
+                for (let u = 0; u < uniqueCount; u++) {
+                    const c = counts[u] || 1;
+                    const base = u * nBones;
+                    for (let b = 0; b < nBones; b++) dense[base + b] /= c;
+                }
+
+                let next = new Float32Array(uniqueCount * nBones);
+                for (let step = 0; step < iterations; step++) {
+                    for (let u = 0; u < uniqueCount; u++) {
+                        const s0 = offsets[u], s1 = offsets[u + 1];
+                        const base = u * nBones;
+                        if (s1 <= s0) {
+                            for (let b = 0; b < nBones; b++) next[base + b] = dense[base + b];
+                            continue;
+                        }
+                        const invDeg = 1.0 / (s1 - s0);
+                        for (let b = 0; b < nBones; b++) {
+                            let avg = 0;
+                            for (let k = s0; k < s1; k++) {
+                                avg += dense[neighbors[k] * nBones + b];
+                            }
+                            next[base + b] = 0.45 * dense[base + b] + 0.55 * (avg * invDeg);
+                        }
+                    }
+                    const tmp = dense; dense = next; next = tmp;
+                }
+
+                for (let u = 0; u < uniqueCount; u++) {
+                    const base = u * nBones;
+                    let i0 = 0, i1 = 0, i2 = 0, i3 = 0;
+                    let v0 = -1, v1 = -1, v2 = -1, v3 = -1;
+                    for (let b = 0; b < nBones; b++) {
+                        const v = dense[base + b];
+                        if (v <= 1e-6) continue;
+                        if (v > v0) {
+                            v3 = v2; i3 = i2; v2 = v1; i2 = i1; v1 = v0; i1 = i0; v0 = v; i0 = b;
+                        } else if (v > v1) {
+                            v3 = v2; i3 = i2; v2 = v1; i2 = i1; v1 = v; i1 = b;
+                        } else if (v > v2) {
+                            v3 = v2; i3 = i2; v2 = v; i2 = b;
+                        } else if (v > v3) {
+                            v3 = v; i3 = b;
+                        }
+                    }
+                    const p0 = v0 > 0 ? v0 : 1, p1 = v1 > 0 ? v1 : 0, p2 = v2 > 0 ? v2 : 0, p3 = v3 > 0 ? v3 : 0;
+                    const sum = p0 + p1 + p2 + p3;
+                    const w0 = p0 / sum, w1 = p1 / sum, w2 = p2 / sum, w3 = p3 / sum;
+                    const origList = uniqueToOrigs[u];
+                    for (let m = 0; m < origList.length; m++) {
+                        const oi = origList[m];
+                        jAttr.setXYZW(oi, i0, p1 > 0 ? i1 : 0, p2 > 0 ? i2 : 0, p3 > 0 ? i3 : 0);
+                        wAttr.setXYZW(oi, w0, w1, w2, w3);
+                    }
+                }
+                jAttr.needsUpdate = true;
+                wAttr.needsUpdate = true;
+            });
+
+            this.refreshWeightHeatmap();
+            window.showToast?.('Smoothed all weights in viewport (Save Painted Weights to commit).', 'info');
         },
 
         normalizeAllWeights() {
@@ -1889,23 +2351,39 @@ import {
             s.wpRedoStack = [];
 
             s.skinnedMeshes.forEach((mesh) => {
+                let cache = s.meshCache.get(mesh);
+                if (!cache) {
+                    cache = buildVertexAdjacency(mesh);
+                    s.meshCache.set(mesh, cache);
+                }
+                const { uniqueCount, uniqueToOrigs } = cache;
                 const jAttr = mesh.geometry.attributes.skinIndex;
                 const wAttr = mesh.geometry.attributes.skinWeight;
-                const n = mesh.geometry.attributes.position.count;
-                for (let i = 0; i < n; i++) {
-                    const sum = wAttr.getX(i) + wAttr.getY(i) + wAttr.getZ(i) + wAttr.getW(i);
+                for (let u = 0; u < uniqueCount; u++) {
+                    const origList = uniqueToOrigs[u];
+                    const rep = origList[0];
+                    const sum = wAttr.getX(rep) + wAttr.getY(rep) + wAttr.getZ(rep) + wAttr.getW(rep);
+                    let j0 = jAttr.getX(rep), j1 = jAttr.getY(rep), j2 = jAttr.getZ(rep), j3 = jAttr.getW(rep);
+                    let w0 = 1, w1 = 0, w2 = 0, w3 = 0;
                     if (sum > 1e-6) {
-                        wAttr.setXYZW(i, wAttr.getX(i) / sum, wAttr.getY(i) / sum, wAttr.getZ(i) / sum, wAttr.getW(i) / sum);
+                        w0 = wAttr.getX(rep) / sum;
+                        w1 = wAttr.getY(rep) / sum;
+                        w2 = wAttr.getZ(rep) / sum;
+                        w3 = wAttr.getW(rep) / sum;
                     } else {
-                        jAttr.setXYZW(i, 0, 0, 0, 0);
-                        wAttr.setXYZW(i, 1, 0, 0, 0);
+                        j0 = j1 = j2 = j3 = 0;
+                    }
+                    for (let m = 0; m < origList.length; m++) {
+                        const oi = origList[m];
+                        jAttr.setXYZW(oi, j0, j1, j2, j3);
+                        wAttr.setXYZW(oi, w0, w1, w2, w3);
                     }
                 }
                 jAttr.needsUpdate = true;
                 wAttr.needsUpdate = true;
             });
             this.refreshWeightHeatmap();
-            window.showToast?.('Normalized all vertex weights.', 'info');
+            window.showToast?.('Normalized all vertex weights (camera preserved).', 'info');
         },
 
         // ── Pointer & Keyboard Events ────────────────────────────────────────
@@ -2252,6 +2730,7 @@ import {
                         mesh_base64: this.state.currentAssetId ? null : this.state.currentMeshBase64,
                         name: this.state.currentName,
                         output_name: bakeIntoGlb ? this.getCustomOutputName() : null,
+                        overwrite: bakeIntoGlb ? this.shouldOverwriteCurrent('vmd') : false,
                         vmd_base64: vmdBase64,
                         clip_name: clipName,
                         flip_z: flipZ,
@@ -2267,11 +2746,15 @@ import {
                         'success'
                     );
                     await this.loadAssetList();
-                    await this.loadMeshFromDescriptor({
-                        assetId: data.asset.id,
-                        url: data.asset.url,
-                        name: data.asset.name,
-                    });
+                    await this.loadMeshFromDescriptor(
+                        {
+                            assetId: data.asset.id,
+                            url: data.asset.url,
+                            name: data.asset.name,
+                        },
+                        null,
+                        { preserveCamera: true, preserveAnim: false }
+                    );
                     return;
                 }
 
@@ -2405,6 +2888,7 @@ import {
                 }))
                 : null;
 
+            const keepCam = Boolean(this.state.modelRoot);
             this.setLoading(true, `Auto-rigging (${engine})...`);
             try {
                 const res = await fetch('/api/rigging/autorig', {
@@ -2415,6 +2899,7 @@ import {
                         mesh_base64: this.state.currentAssetId ? null : this.state.currentMeshBase64,
                         name: this.state.currentName,
                         output_name: this.getCustomOutputName(),
+                        overwrite: this.shouldOverwriteCurrent('autorig'),
                         engine,
                         bone_naming: boneNaming,
                         weight_mode: weightMode,
@@ -2429,11 +2914,15 @@ import {
 
                 window.showToast?.(`Rigged with ${data.bone_count} bones!`, 'success');
                 await this.loadAssetList();
-                await this.loadMeshFromDescriptor({
-                    assetId: data.asset.id,
-                    url: data.asset.url,
-                    name: data.asset.name,
-                });
+                await this.loadMeshFromDescriptor(
+                    {
+                        assetId: data.asset.id,
+                        url: data.asset.url,
+                        name: data.asset.name,
+                    },
+                    null,
+                    { preserveCamera: keepCam, preserveAnim: keepCam }
+                );
             } catch (err) {
                 window.showToast?.(`Auto-rig failed: ${err.message}`, 'error');
             } finally {
@@ -2454,6 +2943,7 @@ import {
                         mesh_base64: this.state.currentAssetId ? null : this.state.currentMeshBase64,
                         name: this.state.currentName,
                         output_name: this.getCustomOutputName(),
+                        overwrite: this.shouldOverwriteCurrent('weights'),
                         method,
                         smooth_iterations: 3,
                     }),
@@ -2465,7 +2955,8 @@ import {
                 await this.loadAssetList();
                 await this.loadMeshFromDescriptor(
                     { assetId: data.asset.id, url: data.asset.url, name: data.asset.name },
-                    null
+                    null,
+                    { preserveCamera: true, preserveAnim: true }
                 );
                 if (prevBoneName && this.state.boneMap[prevBoneName]) {
                     this.state.selectedBone = this.state.boneMap[prevBoneName];
@@ -2510,6 +3001,7 @@ import {
                         mesh_base64: s.currentAssetId ? null : s.currentMeshBase64,
                         name: s.currentName,
                         output_name: this.getCustomOutputName(),
+                        overwrite: this.shouldOverwriteCurrent('weights'),
                         primitives,
                     }),
                 });
@@ -2520,7 +3012,8 @@ import {
                 await this.loadAssetList();
                 await this.loadMeshFromDescriptor(
                     { assetId: data.asset.id, url: data.asset.url, name: data.asset.name },
-                    null
+                    null,
+                    { preserveCamera: true, preserveAnim: true }
                 );
                 if (prevBoneName && this.state.boneMap[prevBoneName]) {
                     this.state.selectedBone = this.state.boneMap[prevBoneName];

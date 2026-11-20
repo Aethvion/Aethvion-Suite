@@ -35,6 +35,7 @@ from core.threed import (
     retarget_vmd_to_skeleton,
     rig_humanoid_glb,
     save_custom_profile,
+    transfer_skin_weights_glb,
     update_skin_weights_glb,
 )
 from core.threed.rigging_engine import build_bone_specs
@@ -65,6 +66,7 @@ class AutoRigRequest(MeshPayloadRequest):
     export_fbx: bool = False
     smooth_iterations: int = 2
     output_name: Optional[str] = None
+    overwrite: bool = False
     tags: Optional[List[str]] = None
 
 
@@ -73,12 +75,14 @@ class AutoWeightsRequest(MeshPayloadRequest):
     smooth_iterations: int = 3
     falloff: float = 4.0
     output_name: Optional[str] = None
+    overwrite: bool = False
     tags: Optional[List[str]] = None
 
 
 class SaveWeightsRequest(MeshPayloadRequest):
     primitives: List[Dict[str, Any]]
     output_name: Optional[str] = None
+    overwrite: bool = False
     tags: Optional[List[str]] = None
 
 
@@ -88,6 +92,7 @@ class LoadVmdRequest(MeshPayloadRequest):
     flip_z: bool = False
     bake_into_glb: bool = False
     output_name: Optional[str] = None
+    overwrite: bool = False
     tags: Optional[List[str]] = None
 
 
@@ -206,6 +211,56 @@ def _blender_autorig_glb(
         return out_p.read_bytes(), fbx_bytes, summary
 
 
+def _save_or_replace_rig_asset(
+    data: bytes,
+    *,
+    overwrite: bool,
+    parent_id: Optional[str],
+    default_name: str,
+    custom_name: Optional[str],
+    source: dict[str, Any],
+    tags: list[str],
+    meta: Optional[dict[str, Any]] = None,
+) -> dict:
+    clean_custom = (custom_name or "").strip()
+    if overwrite and parent_id and store.get(parent_id):
+        rec = store.replace_bytes(
+            parent_id,
+            data,
+            name=clean_custom or None,
+            source=source,
+            tags=tags,
+            meta=meta,
+        )
+        if rec is not None:
+            return rec
+    return store.create_from_bytes(
+        data,
+        ext="glb",
+        kind="mesh",
+        name=clean_custom or default_name,
+        source=source,
+        parents=[parent_id] if parent_id else [],
+        tags=tags,
+        meta=meta,
+    )
+
+
+def _bones_info_to_specs(bones_raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    name_by_idx = {int(b["index"]): b["name"] for b in bones_raw}
+    return [
+        {
+            "id": b["name"],
+            "canonical": b.get("canonical"),
+            "name": b["name"],
+            "parent": name_by_idx.get(int(b.get("parent_index", -1))),
+            "head": b["head"],
+            "tail": b["tail"],
+        }
+        for b in bones_raw
+    ]
+
+
 @router.get("/status")
 async def rigging_status():
     """Return availability of built-in Humanoid Auto-Rigger, local Blender, and UniRig."""
@@ -303,21 +358,31 @@ async def autorig_mesh(req: AutoRigRequest):
                 raise HTTPException(500, res.get("error") or "UniRig failed to rig mesh")
             rigged_bytes = base64.b64decode(res["glb_base64"])
     elif engine == "blender_heat":
-        landmarks = req.landmarks
-        if not landmarks and not req.custom_bones:
-            est = await asyncio.to_thread(estimate_humanoid_landmarks, glb_bytes)
-            landmarks = est["landmarks"]
-        rigged_bytes, fbx_bytes, bsum = await asyncio.to_thread(
-            _blender_autorig_glb,
+        base_rigged, rinfo = await asyncio.to_thread(
+            rig_humanoid_glb,
             glb_bytes,
-            landmarks,
+            req.landmarks,
             custom_bones=req.custom_bones,
             bone_naming=bone_naming,
             bake_test_clips=req.bake_test_clips,
-            export_fbx=req.export_fbx,
+            smooth_iterations=0,
+            weight_mode="capsule",
+            falloff=float(req.falloff or 4.5),
             auto_ground=bool(req.auto_ground),
         )
-        extra_meta.update(bsum)
+        specs_for_bl = _bones_info_to_specs(rinfo["bones"])
+        bl_bytes, fbx_bytes, bsum = await asyncio.to_thread(
+            _blender_autorig_glb,
+            base_rigged,
+            rinfo["landmarks"],
+            custom_bones=specs_for_bl,
+            bone_naming=bone_naming,
+            bake_test_clips=False,
+            export_fbx=req.export_fbx,
+            auto_ground=False,
+        )
+        rigged_bytes, _ = await asyncio.to_thread(transfer_skin_weights_glb, base_rigged, bl_bytes)
+        extra_meta.update({"landmarks": rinfo["landmarks"], **bsum})
     else:
         rigged_bytes, rinfo = await asyncio.to_thread(
             rig_humanoid_glb,
@@ -337,14 +402,14 @@ async def autorig_mesh(req: AutoRigRequest):
     stem = Path(base_name).stem or "character"
     if stem.endswith("_rigged"):
         stem = stem[:-7]
-    out_name = (req.output_name or "").strip() or f"{stem}_rigged"
-    rec = store.create_from_bytes(
+    default_name = f"{stem}_rigged"
+    rec = _save_or_replace_rig_asset(
         rigged_bytes,
-        ext="glb",
-        kind="mesh",
-        name=out_name,
+        overwrite=bool(req.overwrite),
+        parent_id=parent_id,
+        default_name=default_name,
+        custom_name=req.output_name,
         source={"type": "rigging_studio", "engine": engine, "bone_naming": bone_naming},
-        parents=[parent_id] if parent_id else [],
         tags=sorted(set(["rigged", "animated" if inspect_info["animations"] else "skeleton", engine] + list(req.tags or []))),
         meta=extra_meta,
     )
@@ -352,11 +417,12 @@ async def autorig_mesh(req: AutoRigRequest):
 
     fbx_ref = None
     if fbx_bytes:
+        fbx_name = (req.output_name or "").strip() or default_name
         f_rec = store.create_from_bytes(
             fbx_bytes,
             ext="fbx",
             kind="mesh",
-            name=out_name,
+            name=fbx_name,
             source={"type": "rigging_studio", "engine": engine, "bone_naming": bone_naming},
             parents=[rec["id"]],
             tags=["rigged", "fbx", engine],
@@ -385,30 +451,23 @@ async def auto_weight_mesh(req: AutoWeightsRequest):
         insp = await asyncio.to_thread(inspect_rig_glb, glb_bytes)
         if not insp.get("has_rig"):
             raise HTTPException(400, "Target mesh must be rigged before computing Blender weights.")
-        bones_raw = insp["bones"]
-        name_by_idx = {int(b["index"]): b["name"] for b in bones_raw}
-        bone_specs_from_rig = [
-            {
-                "id": b["name"],
-                "canonical": b.get("canonical"),
-                "name": b["name"],
-                "parent": name_by_idx.get(int(b.get("parent_index", -1))),
-                "head": b["head"],
-                "tail": b["tail"],
-            }
-            for b in bones_raw
-        ]
-        weighted_bytes, _fbx, _bsum = await asyncio.to_thread(
+        bone_specs_from_rig = _bones_info_to_specs(insp["bones"])
+        bl_bytes, _fbx, _bsum = await asyncio.to_thread(
             _blender_autorig_glb,
             glb_bytes,
             None,
             custom_bones=bone_specs_from_rig,
             bone_naming="unity_humanoid",
-            bake_test_clips=bool(insp.get("animations")),
+            bake_test_clips=False,
             export_fbx=False,
             auto_ground=False,
         )
-        inspect_info = await asyncio.to_thread(inspect_rig_glb, weighted_bytes)
+        # Transfer Blender Heat weights back onto original GLB so all clips & clean verts stay intact
+        weighted_bytes, inspect_info = await asyncio.to_thread(
+            transfer_skin_weights_glb,
+            glb_bytes,
+            bl_bytes,
+        )
     else:
         try:
             weighted_bytes, inspect_info = await asyncio.to_thread(
@@ -421,15 +480,18 @@ async def auto_weight_mesh(req: AutoWeightsRequest):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
-    out_name = (req.output_name or "").strip() or f"{stem}_weighted"
-    rec = store.create_from_bytes(
+    tags = {"rigged", "weighted", method}
+    if inspect_info.get("animations"):
+        tags.add("animated")
+    tags.update(req.tags or [])
+    rec = _save_or_replace_rig_asset(
         weighted_bytes,
-        ext="glb",
-        kind="mesh",
-        name=out_name,
+        overwrite=bool(req.overwrite),
+        parent_id=parent_id,
+        default_name=f"{stem}_weighted",
+        custom_name=req.output_name,
         source={"type": "rigging_studio", "action": "auto_weights", "method": method},
-        parents=[parent_id] if parent_id else [],
-        tags=sorted(set(["rigged", "weighted", method] + list(req.tags or []))),
+        tags=sorted(tags),
     )
     return {
         "ok": True,
@@ -440,7 +502,7 @@ async def auto_weight_mesh(req: AutoWeightsRequest):
 
 @router.post("/save-weights")
 async def save_painted_weights(req: SaveWeightsRequest):
-    """Save interactively painted JOINTS_0 / WEIGHTS_0 weight buffers into a new GLB."""
+    """Save interactively painted JOINTS_0 / WEIGHTS_0 weight buffers into a new or updated GLB."""
     glb_bytes, parent_id, base_name = _load_mesh_input(req)
     stem = Path(base_name).stem or "character"
     for suffix in ("_painted", "_weighted"):
@@ -456,15 +518,18 @@ async def save_painted_weights(req: SaveWeightsRequest):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    out_name = (req.output_name or "").strip() or f"{stem}_painted"
-    rec = store.create_from_bytes(
+    tags = {"rigged", "weight-painted"}
+    if inspect_info.get("animations"):
+        tags.add("animated")
+    tags.update(req.tags or [])
+    rec = _save_or_replace_rig_asset(
         painted_bytes,
-        ext="glb",
-        kind="mesh",
-        name=out_name,
+        overwrite=bool(req.overwrite),
+        parent_id=parent_id,
+        default_name=f"{stem}_painted",
+        custom_name=req.output_name,
         source={"type": "rigging_studio", "action": "weight_paint"},
-        parents=[parent_id] if parent_id else [],
-        tags=sorted(set(["rigged", "weight-painted"] + list(req.tags or []))),
+        tags=sorted(tags),
     )
     return {
         "ok": True,
@@ -501,14 +566,13 @@ async def load_vmd_motion(req: LoadVmdRequest):
 
         inspect_info = await asyncio.to_thread(inspect_rig_glb, baked_bytes)
         stem = Path(base_name).stem or "character"
-        out_name = (req.output_name or "").strip() or f"{stem}_mmd"
-        rec = store.create_from_bytes(
+        rec = _save_or_replace_rig_asset(
             baked_bytes,
-            ext="glb",
-            kind="mesh",
-            name=out_name,
+            overwrite=bool(req.overwrite),
+            parent_id=parent_id,
+            default_name=f"{stem}_mmd",
+            custom_name=req.output_name,
             source={"type": "rigging_studio", "action": "bake_vmd", "clip": clip_name},
-            parents=[parent_id] if parent_id else [],
             tags=sorted(set(["rigged", "animated", "mmd", "vmd"] + list(req.tags or []))),
             meta={"vmd_summary": summary},
         )

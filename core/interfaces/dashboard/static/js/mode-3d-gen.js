@@ -9,6 +9,8 @@ import { ThreeDViewer } from './3d-viewer.js';
 import {
     escHtml,
     getMeshInfo,
+    variantRoleLabel,
+    groupMeshAssets,
     renderMeshBadgesHtml,
     getThumbUrl,
     uploadAssetThumbnail,
@@ -24,8 +26,11 @@ import {
             uploadedImage: null,
             uploadedImageName: null,
             currentAsset: null,
+            historyAssets: [],
             historyQuery: '',
             historyFilter: 'all',
+            historyGrouped: true,
+            expandedHistoryGroups: new Set(),
             historyTimer: null,
             gameProfiles: [],
             initialized: false,
@@ -161,10 +166,16 @@ import {
             const historyFilters = document.getElementById('tg-history-filters');
             if (historyFilters) {
                 historyFilters.addEventListener('click', (e) => {
-                    const chip = e.target.closest('.tg-fchip');
+                    if (e.target.closest('#tg-toggle-grouped')) {
+                        this.state.historyGrouped = !this.state.historyGrouped;
+                        document.getElementById('tg-toggle-grouped')?.classList.toggle('active', this.state.historyGrouped);
+                        this.renderHistoryList();
+                        return;
+                    }
+                    const chip = e.target.closest('[data-filter]');
                     if (!chip) return;
                     this.state.historyFilter = chip.dataset.filter || 'all';
-                    historyFilters.querySelectorAll('.tg-fchip').forEach((b) => {
+                    historyFilters.querySelectorAll('[data-filter]').forEach((b) => {
                         b.classList.toggle('active', b === chip);
                     });
                     this.loadHistory();
@@ -607,7 +618,7 @@ import {
             if (!list) return;
 
             try {
-                const params = new URLSearchParams({ page: '1', limit: '30' });
+                const params = new URLSearchParams({ page: '1', limit: '60' });
                 const q = (this.state.historyQuery || '').trim();
                 if (q) params.set('q', q);
                 const flt = this.state.historyFilter;
@@ -618,64 +629,153 @@ import {
 
                 const response = await fetch(`/api/3d/history?${params.toString()}`);
                 const data = await response.json();
-                const assets = data.assets || [];
-                const activeKey = String(
-                    this.state.currentAsset?.asset_id ||
-                    this.state.currentAsset?.assetId ||
-                    this.state.currentAsset?.id || ''
-                );
-
-                list.innerHTML = '';
-                assets.forEach(asset => {
-                    const cardKey = String(asset.asset_id || asset.id || '');
-                    const card = document.createElement('div');
-                    card.className = `tg-asset-card${activeKey && cardKey === activeKey ? ' active' : ''}`;
-                    card.dataset.assetId = cardKey;
-                    card.onclick = () => this.showResult(asset);
-
-                    const info = getMeshInfo(asset);
-                    const sizeMB = asset.size_bytes ? `${(asset.size_bytes / (1024 * 1024)).toFixed(1)} MB` : '';
-                    const date = asset.created_at ? new Date(asset.created_at).toLocaleDateString() : '';
-                    const thumbSrc = getThumbUrl(asset);
-                    const thumbHtml = thumbSrc
-                        ? `<img src="${escHtml(thumbSrc)}" alt="Preview" class="tg-asset-thumbnail" loading="lazy">`
-                        : `<div class="tg-asset-placeholder"><i class="fas fa-cube"></i></div>`;
-                    const sourceHtml = info.inputImageName
-                        ? `<span class="tg-asset-source" title="Input image: ${escHtml(info.inputImageName)}">from ${escHtml(info.inputImageName)}</span>`
-                        : '';
-                    const badgesHtml = renderMeshBadgesHtml(asset, {
-                        badgeClass: 'tg-mbadge',
-                        maxBadges: 4,
-                        showUntextured: true,
-                    });
-
-                    card.innerHTML = `
-                        <div class="tg-asset-thumb">${thumbHtml}</div>
-                        <div class="tg-asset-info">
-                            <span class="tg-asset-name" title="${escHtml(asset.name || 'Generated Mesh')}">${escHtml(asset.name || 'Generated Mesh')}</span>
-                            ${sourceHtml}
-                            <div class="tg-asset-badges">${badgesHtml}</div>
-                            <span class="tg-asset-meta">${escHtml([date, sizeMB].filter(Boolean).join(' • '))}</span>
-                        </div>
-                    `;
-                    const imgEl = card.querySelector('.tg-asset-thumbnail');
-                    if (imgEl) {
-                        imgEl.addEventListener('error', () => {
-                            imgEl.replaceWith(Object.assign(document.createElement('div'), {
-                                className: 'tg-asset-placeholder',
-                                innerHTML: '<i class="fas fa-cube"></i>',
-                            }));
-                        });
-                    }
-                    list.appendChild(card);
-                });
-
-                if (assets.length === 0) {
-                    list.innerHTML = '<div style="text-align:center; padding:2rem; color:var(--text-tertiary); font-size:0.8rem;">No matching 3D models</div>';
-                }
+                this.state.historyAssets = data.assets || [];
+                this.renderHistoryList();
             } catch (e) {
                 console.error('[Mode3DGen] History load failed:', e);
             }
+        },
+
+        renderHistoryList() {
+            const list = document.getElementById('tg-history-list');
+            if (!list) return;
+            const assets = this.state.historyAssets || [];
+            const activeKey = String(
+                this.state.currentAsset?.asset_id ||
+                this.state.currentAsset?.assetId ||
+                this.state.currentAsset?.id || ''
+            );
+
+            list.innerHTML = '';
+            if (!assets.length) {
+                list.innerHTML = '<div style="text-align:center; padding:2rem; color:var(--text-tertiary); font-size:0.8rem;">No matching 3D models</div>';
+                return;
+            }
+
+            const bindThumbFallback = (el) => {
+                const imgEl = el.querySelector('.tg-asset-thumbnail');
+                if (imgEl) {
+                    imgEl.addEventListener('error', () => {
+                        imgEl.replaceWith(Object.assign(document.createElement('div'), {
+                            className: 'tg-asset-placeholder',
+                            innerHTML: '<i class="fas fa-cube"></i>',
+                        }));
+                    });
+                }
+            };
+
+            const renderFlatCard = (asset) => {
+                const cardKey = String(asset.asset_id || asset.id || '');
+                const card = document.createElement('div');
+                card.className = `tg-asset-card${activeKey && cardKey === activeKey ? ' active' : ''}`;
+                card.dataset.assetId = cardKey;
+                card.onclick = () => this.showResult(asset);
+
+                const info = getMeshInfo(asset);
+                const sizeMB = asset.size_bytes ? `${(asset.size_bytes / (1024 * 1024)).toFixed(1)} MB` : '';
+                const date = asset.created_at ? new Date(asset.created_at).toLocaleDateString() : '';
+                const thumbSrc = getThumbUrl(asset);
+                const thumbHtml = thumbSrc
+                    ? `<img src="${escHtml(thumbSrc)}" alt="Preview" class="tg-asset-thumbnail" loading="lazy">`
+                    : `<div class="tg-asset-placeholder"><i class="fas fa-cube"></i></div>`;
+                const sourceHtml = info.inputImageName
+                    ? `<span class="tg-asset-source" title="Input image: ${escHtml(info.inputImageName)}">from ${escHtml(info.inputImageName)}</span>`
+                    : '';
+                const badgesHtml = renderMeshBadgesHtml(asset, {
+                    badgeClass: 'tg-mbadge',
+                    maxBadges: 4,
+                    showUntextured: true,
+                });
+
+                card.innerHTML = `
+                    <div class="tg-asset-thumb">${thumbHtml}</div>
+                    <div class="tg-asset-info">
+                        <span class="tg-asset-name" title="${escHtml(asset.name || 'Generated Mesh')}">${escHtml(asset.name || 'Generated Mesh')}</span>
+                        ${sourceHtml}
+                        <div class="tg-asset-badges">${badgesHtml}</div>
+                        <span class="tg-asset-meta">${escHtml([date, sizeMB].filter(Boolean).join(' • '))}</span>
+                    </div>
+                `;
+                bindThumbFallback(card);
+                return card;
+            };
+
+            if (!this.state.historyGrouped) {
+                assets.forEach((asset) => list.appendChild(renderFlatCard(asset)));
+                return;
+            }
+
+            const groups = groupMeshAssets(assets);
+            groups.forEach((g) => {
+                if (g.variants.length === 1) {
+                    list.appendChild(renderFlatCard(g.primary));
+                    return;
+                }
+                const hasActive = g.variants.some((v) => String(v.asset_id || v.id || '') === activeKey);
+                const isExpanded = this.state.expandedHistoryGroups.has(g.key);
+                const wrap = document.createElement('div');
+                wrap.className = `tg-group-wrap${isExpanded ? ' expanded' : ''}${hasActive ? ' has-active' : ''}`;
+
+                const thumbHtml = g.thumbUrl
+                    ? `<img src="${escHtml(g.thumbUrl)}" alt="Preview" class="tg-asset-thumbnail" loading="lazy">`
+                    : `<div class="tg-asset-placeholder"><i class="fas fa-cube"></i></div>`;
+                const sourceHtml = g.inputImageName
+                    ? `<span class="tg-asset-source" title="Input image: ${escHtml(g.inputImageName)}">from ${escHtml(g.inputImageName)}</span>`
+                    : '';
+                const badgesHtml = renderMeshBadgesHtml(g.combinedAsset, {
+                    badgeClass: 'tg-mbadge',
+                    maxBadges: 4,
+                    showUntextured: true,
+                });
+
+                const hdr = document.createElement('button');
+                hdr.type = 'button';
+                hdr.className = 'tg-group-hdr';
+                hdr.innerHTML = `
+                    <div class="tg-asset-thumb">${thumbHtml}</div>
+                    <div class="tg-asset-info">
+                        <div class="tg-group-top">
+                            <span class="tg-asset-name" title="${escHtml(g.title)}">${escHtml(g.title)}</span>
+                            <span class="tg-group-count">${g.variants.length}</span>
+                            <i class="fas fa-chevron-right tg-group-chev"></i>
+                        </div>
+                        ${sourceHtml}
+                        <div class="tg-asset-badges">${badgesHtml}</div>
+                    </div>
+                `;
+                bindThumbFallback(hdr);
+                hdr.onclick = () => {
+                    if (this.state.expandedHistoryGroups.has(g.key)) {
+                        this.state.expandedHistoryGroups.delete(g.key);
+                    } else {
+                        this.state.expandedHistoryGroups.add(g.key);
+                    }
+                    this.renderHistoryList();
+                };
+                wrap.appendChild(hdr);
+
+                if (isExpanded) {
+                    const kids = document.createElement('div');
+                    kids.className = 'tg-group-children';
+                    g.variants.forEach((v) => {
+                        const vk = String(v.asset_id || v.id || '');
+                        const row = document.createElement('div');
+                        row.className = `tg-variant-row${activeKey && vk === activeKey ? ' active' : ''}`;
+                        row.innerHTML = `
+                            <div class="tg-var-info">
+                                <span class="tg-var-role">${escHtml(variantRoleLabel(v))}</span>
+                                <span class="tg-var-name" title="${escHtml(v.name || vk)}">${escHtml(v.name || vk)}</span>
+                            </div>
+                            <div class="tg-asset-badges">${renderMeshBadgesHtml(v, { badgeClass: 'tg-mbadge', maxBadges: 2, showUntextured: false })}</div>
+                        `;
+                        row.onclick = () => this.showResult(v);
+                        kids.appendChild(row);
+                    });
+                    wrap.appendChild(kids);
+                }
+
+                list.appendChild(wrap);
+            });
         }
     };
 

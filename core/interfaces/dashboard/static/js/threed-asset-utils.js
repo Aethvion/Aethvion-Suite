@@ -67,6 +67,160 @@ export function getMeshInfo(asset) {
     };
 }
 
+export function variantRoleLabel(asset) {
+    const info = getMeshInfo(asset);
+    const src = (asset && typeof asset.source === 'object' && asset.source) ? asset.source : {};
+    const tags = Array.isArray(asset?.tags) ? asset.tags.map((t) => String(t).toLowerCase()) : [];
+
+    if (info.gameReady) return info.profileId || 'Game-Ready';
+    if (tags.includes('mmd') || src.action === 'bake_vmd') return 'MMD Baked';
+    if (info.weightPainted || src.action === 'weight_paint') return 'Weight-Painted';
+    if (src.action === 'auto_weights') {
+        const m = src.method ? String(src.method) : 'auto';
+        return `Weights (${m})`;
+    }
+    if (info.rigged) {
+        const eng = src.engine ? ` · ${src.engine}` : '';
+        return `Rigged${eng}`;
+    }
+    if (info.textured) return 'Textured Base';
+    return 'Base Mesh';
+}
+
+function _stripVariantSuffixes(name) {
+    let s = String(name || '').trim();
+    const suffixes = ['_painted', '_weighted', '_rigged', '_mmd', '_normalized'];
+    let changed = true;
+    while (changed && s) {
+        changed = false;
+        for (const suf of suffixes) {
+            if (s.toLowerCase().endsWith(suf) && s.length > suf.length) {
+                s = s.slice(0, -suf.length);
+                changed = true;
+            }
+        }
+    }
+    return s;
+}
+
+export function groupMeshAssets(assets) {
+    const list = Array.isArray(assets) ? assets : [];
+    if (!list.length) return [];
+
+    const byId = new Map();
+    list.forEach((a) => {
+        const id = a?.asset_id || a?.id;
+        if (id) byId.set(id, a);
+    });
+
+    const findAncRoot = (asset) => {
+        let cur = asset;
+        const seen = new Set();
+        while (cur) {
+            const cid = cur.asset_id || cur.id;
+            if (!cid || seen.has(cid)) break;
+            seen.add(cid);
+            const parents = Array.isArray(cur.parents) ? cur.parents : [];
+            const parentMeshId = parents.find((pid) => byId.has(pid));
+            if (!parentMeshId) return cid;
+            cur = byId.get(parentMeshId);
+        }
+        return asset.asset_id || asset.id || '';
+    };
+
+    const groupsMap = new Map();
+    list.forEach((a) => {
+        const meta = (a && typeof a.meta === 'object' && a.meta) ? a.meta : {};
+        let key = '';
+        if (meta.input_image_id) {
+            key = `img:${meta.input_image_id}`;
+        } else if (meta.input_image_name) {
+            key = `iname:${String(meta.input_image_name).toLowerCase()}`;
+        } else {
+            key = `anc:${findAncRoot(a)}`;
+        }
+        if (!groupsMap.has(key)) {
+            groupsMap.set(key, { key, variants: [] });
+        }
+        groupsMap.get(key).variants.push(a);
+    });
+
+    const out = [];
+    groupsMap.forEach((g) => {
+        g.variants.sort((x, y) => String(y?.created_at || '').localeCompare(String(x?.created_at || '')));
+        const primary = g.variants[0];
+        const oldest = g.variants[g.variants.length - 1];
+        const primInfo = getMeshInfo(primary);
+        const inputImg = primInfo.inputImageName || getMeshInfo(oldest).inputImageName || '';
+
+        let title = '';
+        if (g.variants.length === 1) {
+            title = primary.name || primary.id || '3D Model';
+        } else {
+            const baseStem = _stripVariantSuffixes(oldest.name || primary.name || '');
+            const isGeneric = !baseStem || /^(character|mesh|model|textured|asset)$/i.test(baseStem);
+            if (isGeneric && inputImg) {
+                title = inputImg.replace(/\.[^/.]+$/, '');
+            } else {
+                title = baseStem || (inputImg ? inputImg.replace(/\.[^/.]+$/, '') : (primary.name || '3D Model'));
+            }
+        }
+
+        const mergedInfo = { ...primInfo };
+        const mergedTags = new Set();
+        g.variants.forEach((v) => {
+            const vi = getMeshInfo(v);
+            if (vi.textured) mergedInfo.textured = true;
+            if (vi.hasPbr) mergedInfo.hasPbr = true;
+            if (vi.hasUvs) mergedInfo.hasUvs = true;
+            if (vi.rigged) mergedInfo.rigged = true;
+            if (vi.animated) mergedInfo.animated = true;
+            if (vi.weightPainted) mergedInfo.weightPainted = true;
+            if (vi.gameReady) mergedInfo.gameReady = true;
+            mergedInfo.boneCount = Math.max(mergedInfo.boneCount, vi.boneCount);
+            mergedInfo.animationCount = Math.max(mergedInfo.animationCount, vi.animationCount);
+            if (!mergedInfo.profileId && vi.profileId) mergedInfo.profileId = vi.profileId;
+            if (Array.isArray(v.tags)) v.tags.forEach((t) => mergedTags.add(t));
+        });
+
+        const combinedAsset = {
+            ...primary,
+            tags: Array.from(mergedTags),
+            meta: {
+                ...(primary.meta || {}),
+                input_image_name: inputImg,
+                mesh_info: {
+                    ...((primary.meta && primary.meta.mesh_info) || {}),
+                    textured: mergedInfo.textured,
+                    has_pbr: mergedInfo.hasPbr,
+                    has_uvs: mergedInfo.hasUvs,
+                    rigged: mergedInfo.rigged,
+                    bone_count: mergedInfo.boneCount,
+                    animated: mergedInfo.animated,
+                    animation_count: mergedInfo.animationCount,
+                    weight_painted: mergedInfo.weightPainted,
+                    game_ready: mergedInfo.gameReady,
+                    profile_id: mergedInfo.profileId,
+                    triangles: mergedInfo.triangles,
+                    vertices: mergedInfo.vertices,
+                },
+            },
+        };
+
+        out.push({
+            key: g.key,
+            title,
+            inputImageName: inputImg,
+            variants: g.variants,
+            primary,
+            combinedAsset,
+            thumbUrl: getThumbUrl(primary),
+        });
+    });
+
+    return out;
+}
+
 export function renderMeshBadgesHtml(asset, opts = {}) {
     const info = getMeshInfo(asset);
     const maxBadges = Number.isFinite(opts.maxBadges) ? opts.maxBadges : 6;
@@ -217,6 +371,8 @@ if (typeof window !== 'undefined') {
         escHtml,
         formatTriCount,
         getMeshInfo,
+        variantRoleLabel,
+        groupMeshAssets,
         renderMeshBadgesHtml,
         matchesMeshFilter,
         getThumbUrl,

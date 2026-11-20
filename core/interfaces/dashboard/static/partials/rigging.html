@@ -22,6 +22,7 @@
                     <button type="button" class="rg-fchip" data-filter="rigged">Rigged</button>
                     <button type="button" class="rg-fchip" data-filter="animated">Anim</button>
                     <button type="button" class="rg-fchip" data-filter="game_ready">Game</button>
+                    <button type="button" class="rg-fchip active" id="rg-toggle-grouped" title="Group derived variants by source image / model">Grouped</button>
                 </div>
                 <div class="rg-asset-list" id="rg-asset-list">
                     <div class="rg-asset-empty">Loading 3D models…</div>
@@ -32,6 +33,10 @@
                         <input type="text" id="rg-output-name" class="rg-input" placeholder="e.g. hero_knight_rigged">
                         <button type="button" class="rg-mini-btn rg-save-name-btn" id="rg-rename-asset" title="Rename selected asset" disabled>Save</button>
                     </div>
+                    <label class="rg-check rg-save-copy-row" title="Unchecked: weight / re-rig edits update the current rigged model in place instead of creating extra duplicates">
+                        <input type="checkbox" id="rg-save-as-new">
+                        <span>Save edits as new variant</span>
+                    </label>
                 </div>
                 <div class="rg-dropzone" id="rg-dropzone">
                     <i class="fas fa-cloud-arrow-up"></i>
@@ -376,6 +381,10 @@
                 <label class="rg-check">
                     <input type="checkbox" id="rg-wp-normalize" checked>
                     <span>Auto-Normalize</span>
+                </label>
+                <label class="rg-check" title="Follow connected mesh surface & front faces so brush never bleeds through onto body behind limbs">
+                    <input type="checkbox" id="rg-wp-surface" checked>
+                    <span>Surface Only</span>
                 </label>
             </div>
 

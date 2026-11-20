@@ -25,6 +25,7 @@ from .rigging_engine import (
     inspect_rig_glb,
     recompute_skin_weights_glb,
     rig_humanoid_glb,
+    transfer_skin_weights_glb,
     update_skin_weights_glb,
 )
 from .vmd_parser import (
@@ -55,5 +56,6 @@ __all__ = [
     "retarget_vmd_to_skeleton",
     "rig_humanoid_glb",
     "save_custom_profile",
+    "transfer_skin_weights_glb",
     "update_skin_weights_glb",
 ]
